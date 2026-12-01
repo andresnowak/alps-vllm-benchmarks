@@ -1,0 +1,11 @@
+name	scenario	input_len	output_len	prompts	warmup_prompts	concurrency	input_range_ratio	output_range_ratio
+decode-c1	decode	1024	512	128	16	1	0.2	0.2
+decode-c4	decode	1024	512	128	16	4	0.2	0.2
+decode-c8	decode	1024	512	128	16	8	0.2	0.2
+decode-c16	decode	1024	512	160	32	16	0.2	0.2
+decode-c32	decode	1024	512	320	64	32	0.2	0.2
+decode-c64	decode	1024	512	640	128	64	0.2	0.2
+decode-c128	decode	1024	512	1280	256	128	0.2	0.2
+decode-c256	decode	1024	512	2560	512	256	0.2	0.2
+decode-c512	decode	1024	512	5120	512	512	0.2	0.2
+decode-c1024	decode	1024	512	10240	1024	1024	0.2	0.2

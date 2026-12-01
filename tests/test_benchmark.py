@@ -169,6 +169,25 @@ class InputRangeRatioTests(unittest.TestCase):
         flag = command.index("--random-range-ratio")
         self.assertEqual(json.loads(command[flag + 1]), {"input": 0.5, "output": 0.0})
 
+    def test_output_range_ratio_spreads_the_answers(self) -> None:
+        from benchmark import build_benchmark_command
+
+        directory = Path(tempfile.mkdtemp())
+        suite = directory / "suite.tsv"
+        suite.write_text(
+            "name\tscenario\tinput_len\toutput_len\tprompts\twarmup_prompts\tconcurrency\tinput_range_ratio\toutput_range_ratio\n"
+            "both\tdecode\t1024\t512\t160\t32\t16\t0.2\t0.2\n"
+            "out\tdecode\t1024\t512\t160\t32\t16\t\t0.2\n"
+            "fixed\tdecode\t1024\t512\t160\t32\t16\t\t\n"
+        )
+        args = mock.Mock(base_url="http://x", served_model_name="m", model="m")
+        ratios = []
+        for point in load_suite(suite):
+            command = build_benchmark_command(args, point, Path("r.json"), label="p", warmups=0)
+            flag = "--random-range-ratio"
+            ratios.append(json.loads(command[command.index(flag) + 1]) if flag in command else None)
+        self.assertEqual(ratios, [{"input": 0.2, "output": 0.2}, {"input": 0.0, "output": 0.2}, None])
+
     def test_bad_ratios_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "between 0 and 1"):
             load_suite(self.write_suite("1.5"))

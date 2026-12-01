@@ -1,12 +1,12 @@
-name	scenario	input_len	output_len	prompts	warmup_prompts	concurrency	passes
-conc-c1	concurrency	1024	128	128	16	1	
-conc-c4	concurrency	1024	128	128	16	4	
-conc-c16	concurrency	1024	128	128	32	16	
-conc-c32	concurrency	1024	128	128	64	32	
-conc-c64	concurrency	1024	128	256	128	64	
-prefill-1k	prefill	1024	32	128	16	8	
-prefill-4k	prefill	4096	32	128	16	8	
-prefill-16k	prefill	16384	32	128	16	8	
-decode-128	decode	256	128	128	16	8	3
-decode-512	decode	256	512	128	16	8	3
-decode-1024	decode	256	1024	128	16	8	3
+name	scenario	input_len	output_len	prompts	warmup_prompts	concurrency	input_range_ratio	output_range_ratio	passes
+conc-c1	concurrency	1024	128	128	16	1	0.2	0.2	
+conc-c4	concurrency	1024	128	128	16	4	0.2	0.2	
+conc-c16	concurrency	1024	128	160	32	16	0.2	0.2	
+conc-c32	concurrency	1024	128	320	64	32	0.2	0.2	
+conc-c64	concurrency	1024	128	640	128	64	0.2	0.2	
+prefill-1k	prefill	1024	32	128	16	8	0.2		
+prefill-4k	prefill	4096	32	128	16	8	0.2		
+prefill-16k	prefill	16384	32	128	16	8	0.2		
+decode-128	decode	256	128	128	16	8	0.2	0.2	3
+decode-512	decode	256	512	128	16	8	0.2	0.2	3
+decode-1024	decode	256	1024	128	16	8	0.2	0.2	3

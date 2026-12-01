@@ -43,6 +43,9 @@ BENCHMARK_TEMPERATURE = 0.0
 MIN_PERCENTILE_SAMPLES = 100
 STATUS_INTERVAL_SECONDS = 60
 RANDOM_DATASET = "random"
+# Suite columns that spread random prompt and answer lengths, and the side of vllm bench's
+# --random-range-ratio each one sets.
+RANGE_RATIOS = {"input_range_ratio": "input", "output_range_ratio": "output"}
 SUMMARY_FIELDS = (
     "name",
     "scenario",
@@ -164,16 +167,20 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"line {line}: warmup_prompts must reach concurrency"
                 )
-            # The optional input_range_ratio column spreads random prompt lengths uniformly over
-            # input_len x [1 - r, 1 + r], so steps of different sizes meet in one point. Empty means
-            # every prompt has input_len tokens; only set points carry the key.
-            ratio = (row.get("input_range_ratio") or "").strip()
-            if ratio:
-                point["input_range_ratio"] = float(ratio)
-                if not 0 < point["input_range_ratio"] < 1:
-                    raise ValueError(f"line {line}: input_range_ratio must be between 0 and 1")
-                if point["dataset"] != RANDOM_DATASET:
-                    raise ValueError(f"line {line}: input_range_ratio needs random prompts")
+            # The optional input_range_ratio and output_range_ratio columns spread random prompt
+            # and answer lengths uniformly over len x [1 - r, 1 + r]. Spread prompts make steps of
+            # different sizes meet in one point. Spread answers keep a closed loop out of waves:
+            # with fixed answers, requests that start together also end together (Chonk c512 and
+            # c1024 measured the waves, not steady throughput). Empty means fixed lengths; only set
+            # points carry the key.
+            for column in RANGE_RATIOS:
+                ratio = (row.get(column) or "").strip()
+                if ratio:
+                    point[column] = float(ratio)
+                    if not 0 < point[column] < 1:
+                        raise ValueError(f"line {line}: {column} must be between 0 and 1")
+                    if point["dataset"] != RANDOM_DATASET:
+                        raise ValueError(f"line {line}: {column} needs random prompts")
             # The optional random_prefix_len column puts the same random_prefix_len random tokens
             # in front of every prompt of the point (vllm bench --random-prefix-len). With the
             # server's prefix cache on, it becomes a shared cached prefix; input_len is then the
@@ -442,12 +449,9 @@ def build_benchmark_command(
             "--input-len",
             str(point["input_len"]),
         ]
-        if "input_range_ratio" in point:
-            # Output lengths stay fixed; only the prompt lengths spread.
-            dataset_args += [
-                "--random-range-ratio",
-                json.dumps({"input": point["input_range_ratio"], "output": 0.0}),
-            ]
+        ratios = {side: point.get(column, 0.0) for column, side in RANGE_RATIOS.items()}
+        if any(ratios.values()):
+            dataset_args += ["--random-range-ratio", json.dumps(ratios)]
         if "random_prefix_len" in point:
             dataset_args += ["--random-prefix-len", str(point["random_prefix_len"])]
     else:

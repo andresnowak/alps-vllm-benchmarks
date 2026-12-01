@@ -372,6 +372,14 @@ The standard suite contains 11 points:
 - prefill scaling at concurrency 8 with 1K, 4K, and 16K input tokens;
 - decode scaling at concurrency 8 with 128, 512, and 1024 output tokens.
 
+Its closed-loop points, and those of `pareto-decode.tsv` and `pareto-decode-c1024.tsv`, send
+`max(128, 10 × concurrency)` prompts and spread prompt and answer lengths by ±20%
+(`input_range_ratio`, `output_range_ratio`; prefill points spread only the prompts). With about
+two prompts per slot and fixed answers, requests that start together also end together, and a
+point measures those waves instead of steady throughput (Chonk PD at 512 and 1,024 in flight,
+jobs 5489503-5489505). SemiAnalysis InferenceX sends 10 × concurrency prompts with spread lengths for the
+same reason. The lengths are means, so earlier runs of these suites are not exactly comparable.
+
 The long-context suite preserves the standard suite for historical comparison and separately tests
 32K, 128K, and 256K input contexts with 128 output tokens at concurrency 8. Run it against the
 four-node TP=4/DCP=4 production-parity scenario, whose 1,048,576-token context limit,
@@ -477,12 +485,14 @@ the server's count for any request differs. The request count is exact.
 
 ### Poisson arrivals and shared prefixes
 
-Three optional suite columns change how a random-token point sends its requests:
+Four optional suite columns change how a random-token point sends its requests:
 
 - `request_rate`: requests start as a Poisson process at this many requests per second
   (`vllm bench --request-rate`); `concurrency` is then only a cap.
 - `input_range_ratio` r: prompt lengths spread evenly over `input_len` × [1 − r, 1 + r], so steps
   of different sizes meet in one point.
+- `output_range_ratio` r: answer lengths spread the same way over `output_len` × [1 − r, 1 + r],
+  so requests that start together do not all end together.
 - `random_prefix_len`: the same random prefix of this many tokens goes before every prompt of the
   point (`--random-prefix-len`). With prefix caching on, it becomes a shared cached prefix, and
   `input_len` is then the new part only.
@@ -528,7 +538,7 @@ manifest keeps each pass's full `profile_export_aiperf.json`, with output tokens
 session (interactivity) and AgentX's `submission_valid` flag.
 
 Every point uses deterministic greedy sampling (`temperature=0`) with random prompt generation seeded
-to zero. Each measured repetition contains at least 128 requests (256 at concurrency 64), so every
+to zero. Each measured repetition contains at least 128 requests (10 × concurrency above 12), so every
 reported p99 is derived from at least 128 request observations.
 
 The benchmark requires the server `/tokenize` endpoint, verifies raw and chat-template tokenization
