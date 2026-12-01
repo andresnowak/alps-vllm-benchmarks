@@ -146,6 +146,9 @@ esac
 
 LOGROOT="${LOGROOT:-${ROOT}/logs}"
 RESULTS_ROOT="${RESULTS_ROOT:-${ROOT}/results}"
+# Persistent cache for benchmark clients installed at run time (uv packages, AgentX traces).
+# The EDF mounts the user's Ritom scratch, so the container sees the same path.
+CLIENT_CACHE="${CLIENT_CACHE:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/client-cache}"
 LOGDIR="${LOGROOT}/run-${SLURM_JOB_ID}"
 mkdir -p "${LOGDIR}" "${RESULTS_ROOT}"
 SLURM_BATCH_SCRIPT="${LOGDIR}/submitted-batch-script.sbatch"
@@ -404,7 +407,8 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
       --logdir "${LOGDIR}" \
       --batch-script "${SLURM_BATCH_SCRIPT}" \
       --bencher-project "${BENCHER_PROJECT}" \
-      --bencher-testbed "${BENCHER_TESTBED}"
+      --bencher-testbed "${BENCHER_TESTBED}" \
+      --client-cache "${CLIENT_CACHE}"
   status "benchmark suite complete"
   echo "benchmark complete"
 elif [[ "${SMOKE_ONLY:-0}" == "1" ]]; then

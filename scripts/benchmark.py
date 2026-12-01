@@ -34,6 +34,7 @@ from script_utils import (
     canonical_sha256,
     file_sha256,
 )
+import agentx
 import multi_turn
 import server_metrics
 
@@ -88,18 +89,13 @@ BENCHER_MEASURES = {
 
 # Load and validate every point in a tab-separated benchmark suite.
 def load_suite(path: Path) -> list[dict[str, Any]]:
-    required = {
-        "name",
-        "scenario",
-        "input_len",
-        "output_len",
-        "prompts",
-        "warmup_prompts",
-        "concurrency",
-    }
+    required = {"name", "scenario"}
+    # AgentX rows replay recorded sessions and have no request-shape columns.
+    shape = {"input_len", "output_len", "prompts", "warmup_prompts", "concurrency"}
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
-        missing = required.difference(reader.fieldnames or ())
+        columns = set(reader.fieldnames or ())
+        missing = required.difference(columns)
         if missing:
             raise ValueError(f"suite is missing columns: {', '.join(sorted(missing))}")
         points: list[dict[str, Any]] = []
@@ -117,10 +113,18 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
             # The optional driver column picks the client; empty means vllm bench serve.
             # Only multi-turn points carry a driver key, so other suites keep their identity.
             driver = (row.get("driver") or "").strip()
+            if driver == agentx.DRIVER:
+                del point["dataset"]
+                agentx.parse_row(row, point, line)
+                points.append(point)
+                continue
             if driver == multi_turn.DRIVER:
                 multi_turn.parse_row(row, point, line)
             elif driver:
                 raise ValueError(f"line {line}: unknown driver {driver!r}")
+            missing = shape.difference(columns)
+            if missing:
+                raise ValueError(f"suite is missing columns: {', '.join(sorted(missing))}")
             for field in (
                 "input_len",
                 "output_len",
@@ -189,8 +193,8 @@ def dataset_file(dataset_dir: Path, point: dict[str, Any]) -> Path:
     return dataset_dir / f"{point['dataset']}-in{point['input_len']}.jsonl"
 
 
-# The points a model without a chat template (api=completions) cannot run. The multi-turn client
-# sends chat requests. Real-text prompt files are cut to length under a chat
+# The points a model without a chat template (api=completions) cannot run. The multi-turn and
+# AgentX clients send chat requests. Real-text prompt files are cut to length under a chat
 # template, unless make-dataset.py built them with --no-chat-template (chat_template false in
 # <dataset>.build.json): then they are cut to raw token counts, as /v1/completions sends them.
 def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[str]:
@@ -210,6 +214,10 @@ def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[st
 def resolve_datasets(points: list[dict[str, Any]], dataset_dir: Path) -> dict[str, Any]:
     records = {}
     for point in points:
+        if point.get("driver") == agentx.DRIVER:
+            # AgentX downloads its public dataset itself; the name pins the version.
+            records[point["name"]] = {"public_dataset": point["dataset"]}
+            continue
         if point.get("driver") == multi_turn.DRIVER:
             path = multi_turn.text_file(dataset_dir, point)
             if not path.is_file():
@@ -278,6 +286,7 @@ def run_with_heartbeat(
     *,
     interval_seconds: float = STATUS_INTERVAL_SECONDS,
     env: dict[str, str] | None = None,
+    cwd: Path | None = None,
 ) -> None:
     if interval_seconds <= 0:
         raise ValueError("status interval must be positive")
@@ -285,6 +294,8 @@ def run_with_heartbeat(
     options: dict[str, Any] = {}
     if env is not None:
         options["env"] = {**os.environ, **env}
+    if cwd is not None:
+        options["cwd"] = cwd
     process = subprocess.Popen(command, **options)
     try:
         while True:
@@ -514,6 +525,56 @@ def run_multi_turn(
         "conversations_config": config_file.name,
     }
     return result, total_input_tokens, command, record
+
+
+# Where AgentX keeps the traces and its corpus cache, under CLIENT_CACHE.
+def agentx_cache(args: argparse.Namespace) -> Path:
+    cache = args.client_cache / "agentx"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+# Install the AgentX harness into container /tmp (RAM) with uv and download the suite's traces;
+# return its executable.
+def prepare_agentx(args: argparse.Namespace, points: list[dict[str, Any]]) -> Path:
+    if args.client_cache is None:
+        raise ValueError("agentx points need --client-cache (CLIENT_CACHE) for uv and the traces")
+    environment = Path(tempfile.mkdtemp(prefix="agentx-", dir=args.client_env_root))
+    run_with_heartbeat(
+        ["bash", str(ROOT / "scripts/client-env.sh"), str(environment), agentx.PYTHON,
+         *agentx.PACKAGES],
+        "AgentX client install",
+        env={"CLIENT_CACHE": str(args.client_cache)},
+    )
+    executable = environment / "bin/agentx"
+    cache = agentx_cache(args)
+    command, env = agentx.download(executable, points, cache)
+    run_with_heartbeat(command, "AgentX trace download", env=env, cwd=cache)
+    return executable
+
+
+# Run one AgentX replay; return its metrics and the command.
+def run_agentx(
+    args: argparse.Namespace,
+    point: dict[str, Any],
+    output_dir: Path,
+    *,
+    duration: int,
+    label: str,
+) -> tuple[dict[str, Any], int, list[str]]:
+    command = agentx.command(
+        point,
+        agentx=args.agentx,
+        base_url=args.base_url,
+        served_model_name=args.served_model_name,
+        tokenizer=args.model,
+        duration=duration,
+        output_dir=output_dir,
+    )
+    cache = agentx_cache(args)
+    run_with_heartbeat(command, label, env=agentx.environment(cache), cwd=cache)
+    result, total_input_tokens = agentx.load_result(output_dir, point)
+    return result, total_input_tokens, command
 
 
 # Load one completed invocation and enforce request and post-template token counts.
@@ -804,6 +865,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument(
+        "--client-cache",
+        type=Path,
+        default=Path(os.environ["CLIENT_CACHE"]) if os.environ.get("CLIENT_CACHE") else None,
+        help="persistent cache for benchmark clients: uv packages and AgentX traces",
+    )
+    parser.add_argument(
+        "--client-env-root",
+        type=Path,
+        default=Path(tempfile.gettempdir()),
+        help="where client environments are installed for this run (RAM-backed /tmp)",
+    )
+    parser.add_argument(
         "--multi-turn-request-timeout",
         type=int,
         default=1800,
@@ -834,6 +907,10 @@ def main() -> int:
                 f"--no-chat-template in {args.dataset_dir}: {', '.join(chat_only)}"
             )
     datasets = resolve_datasets(points, args.dataset_dir)
+    clients = {}
+    if any(point.get("driver") == agentx.DRIVER for point in points):
+        args.agentx = prepare_agentx(args, points)
+        clients[agentx.DRIVER] = {"python": agentx.PYTHON, "packages": list(agentx.PACKAGES)}
     scenario = json.loads(scenario_path.read_text())
     scenario_id = str(scenario["id"])
     timestamp = datetime.now(timezone.utc)
@@ -921,6 +998,9 @@ def main() -> int:
         "temperature": BENCHMARK_TEMPERATURE,
         "token_alignment": token_alignment,
     }
+    # Only suites with client-installed drivers record them, so others keep their identity.
+    if clients:
+        suite_identity["clients"] = clients
     model_for_fingerprint = {key: value for key, value in model.items() if key != "path"}
     experiment_identity = {
         "schema_version": 1,
@@ -1024,6 +1104,29 @@ def main() -> int:
             point_label = f"warmup {index}/{len(points)} {point['name']}"
             extra: dict[str, Any] = {}
             metrics_before = server_metrics.scrape_all(metric_urls)
+            if point.get("driver") == agentx.DRIVER:
+                log_status(
+                    f"{point_label}: starting; dataset={point['dataset']} "
+                    f"concurrency={point['concurrency']} duration={point['warmup_duration']}s"
+                )
+                warmup_out = warmup_dir / point["name"]
+                _, total_input_tokens, command = run_agentx(
+                    args, point, warmup_out, duration=point["warmup_duration"], label=point_label
+                )
+                manifest["warmup"]["points"].append(
+                    {
+                        **point,
+                        "total_input_tokens": total_input_tokens,
+                        "raw_result": str((warmup_out / agentx.RESULT_FILE).relative_to(output_dir)),
+                        "raw_sha256": file_sha256(warmup_out / agentx.RESULT_FILE),
+                        "command": command,
+                        "server_metrics": server_metrics.difference_all(
+                            metrics_before, server_metrics.scrape_all(metric_urls)
+                        ),
+                    }
+                )
+                atomic_json(output_dir / "manifest.json", manifest)
+                continue
             warmup = make_warmup_point(point)
             effective_input_len = (
                 point["input_len"] + point.get("random_prefix_len", 0)
@@ -1092,6 +1195,8 @@ def main() -> int:
             effective_input_len = (
                 point["input_len"] + point.get("random_prefix_len", 0)
                 + token_alignment["chat_template_token_overhead"]
+                if "input_len" in point
+                else None
             )
             point_raw_dir = raw_dir / point["name"]
             point_raw_dir.mkdir()
@@ -1124,7 +1229,17 @@ def main() -> int:
                 )
                 extra = {}
                 metrics_before = server_metrics.scrape_all(metric_urls)
-                if point.get("driver") == multi_turn.DRIVER:
+                if point.get("driver") == agentx.DRIVER:
+                    log_status(
+                        f"{point_label}: starting; dataset={point['dataset']} "
+                        f"concurrency={point['concurrency']} duration={point['duration']}s"
+                    )
+                    run_out = raw_dir / point["name"] / f"repetition-{repetition}"
+                    result, total_input_tokens, command = run_agentx(
+                        args, point, run_out, duration=point["duration"], label=point_label
+                    )
+                    raw_file = run_out / agentx.RESULT_FILE
+                elif point.get("driver") == multi_turn.DRIVER:
                     log_status(
                         f"{point_label}: starting; "
                         f"in={point['input_len']} out={point['output_len']} "
@@ -1187,7 +1302,11 @@ def main() -> int:
                         "effective_input_len"
                     ],
                     "repetitions": args.repetitions,
-                    "total_prompts": point["prompts"] * args.repetitions,
+                    "total_prompts": (
+                        point["prompts"] * args.repetitions
+                        if "prompts" in point
+                        else sum(int(m.get("completed", 0)) for m in measurements[point["name"]])
+                    ),
                     **aggregate,
                     **server_summary(server_measures[point["name"]], queue_role, decode_role),
                 }

@@ -101,6 +101,7 @@ uenv's packages are read-only; the status file records the skip.
 | `sbatch/download.sbatch` | Resumable model download job |
 | `benchmarks/` | Standard short-context and production-parity long-context suites |
 | `tools/vllm-multi-turn/` | vLLM's multi-turn chat benchmark, vendored for multi-turn suite points |
+| `scripts/client-env.sh` | Installs benchmark clients (AgentX) with uv into a RAM-backed environment at run time |
 | `results/` | Versionable benchmark records |
 | `logs/` | Ignored Slurm, server, smoke, and cache logs |
 | `tools/install-bencher.sh` | Pinned repository-local Bencher CLI installer |
@@ -169,8 +170,8 @@ scenario layers. A `null` value in it leaves the option out, and `tensor_paralle
 The Apertus2 checkpoints are base models without a chat template. Their profiles use raw
 `/v1/completions`. Random-token suites run as they are. Real-text suites need prompt files cut to
 raw token counts with the model's tokenizer, in the profile's `DATASET_DIR` (see
-[Real-text prompts](#real-text-prompts)). The harness refuses multi-turn points for them,
-because that client sends chat requests. They pin their own UCCL
+[Real-text prompts](#real-text-prompts)). The harness refuses multi-turn and AgentX points for them,
+because those clients send chat requests. They pin their own UCCL
 overlay (UCCL main 1c9e39bb, built with `MODEL_PROFILE=<profile> tools/build-uccl-overlay.sh`) and
 apply the runtime patches `0001`, `0002` and `0003` (see [Runtime patches](#runtime-patches)).
 `0002` is for online FP8: vLLM's `numa-bind` binds each worker's memory to its own CPU node, and
@@ -490,6 +491,39 @@ Three optional suite columns change how a random-token point sends its requests:
 per second. `benchmarks/poisson-agentic.tsv` sends a 100K shared prefix plus 7.5K to 12.5K new
 tokens at 0.8 to 2.8 requests per second; run it with `+agentic-prefill` (128K context, prefix
 cache on, 16,384-token steps, at most 8,192 tokens of one request per step).
+
+### AgentX: recorded coding-agent sessions
+
+`benchmarks/agentx.tsv` replays real Claude Code sessions with the
+[AgentX harness](https://github.com/SemiAnalysisAI/agentx-harness) (a fork of NVIDIA AIPerf):
+long, growing prompts (median 142K tokens), short answers, more than 96% prefix reuse, subagents,
+and the recorded idle time between turns. Its points set `driver=agentx` and name a public
+dataset, the number of sessions replayed at once (`concurrency`, each with its subagents), and
+the seconds of replay per measured pass (`duration`) and in the warmup pass (`warmup_duration`).
+The harness refuses replays shorter than 900 seconds, so the suite parser does too.
+
+The harness is not in the vLLM image. When a suite has AgentX points, `scripts/benchmark.py`
+installs the pinned version from `scripts/agentx.py` with `uv pip install` into container `/tmp`
+(RAM) before the first point; `scripts/client-env.sh` does the install. uv's package and Python
+caches and the downloaded traces stay in `CLIENT_CACHE`
+(default `/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/client-cache`), so after the first job
+the install takes seconds. Right after the install, the benchmark process (on node 0) downloads
+the suite's traces. This is the only step that goes to the Hugging Face Hub: the replays keep the
+job's `HF_HUB_OFFLINE=1` and read the cache. Nothing needs to be set up beforehand.
+
+The server must fit the dataset's context (256K for the `_256k` datasets) and keep prefix caching
+on; `production` (512K context, prefix caching) does both:
+
+```bash
+./scripts/submit-serve.py --scenario production \
+  --benchmark-suite benchmarks/agentx.tsv --time 08:00:00
+```
+
+Each point runs a 15-minute warmup and three 30-minute measured passes, so the three points take
+about five and a half hours, plus a few minutes for the first download (569 MB) and corpus rebuild. The
+summary maps AIPerf's TTFT, inter-token latency and throughput onto the usual columns; the
+manifest keeps each pass's full `profile_export_aiperf.json`, with output tokens per second per
+session (interactivity) and AgentX's `submission_valid` flag.
 
 Every point uses deterministic greedy sampling (`temperature=0`) with random prompt generation seeded
 to zero. Each measured repetition contains at least 128 requests (256 at concurrency 64), so every
