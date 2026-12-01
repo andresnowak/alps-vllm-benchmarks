@@ -642,7 +642,24 @@ caches without changing inference correctness.
 `manifest.json` schema 2 records the repository state, selected runtime backend, software-stack
 reference and immutable digest, the exact Slurm spool script, model identity, EDF environment
 source, resolved scenario, topology, per-node runtime identities, complete executed server and
-benchmark commands, cache status, and result hashes.
+benchmark commands, cache status, and result hashes. It also records:
+
+- `setup_fingerprint`: the hash of what is served and how (model, image, scenario, topology,
+  runtime, serving-path harness files), without the suite or the harness revision. Runs of one
+  setup share it across suites and commits, so it keys a curve and the parent of a next run.
+- `harness`: the SHA-256 of each serving-path file (`serve.sbatch`, the workers, `pd-proxy.py`,
+  the Mooncake proxy, `scenario.py`) and `PD_PROXY_WORKERS`, so a run shows which proxy it used
+  even from an uncommitted tree.
+- `stages` and `stage_seconds`: job start, server ready, benchmark start, warmup end, measurement
+  start and end, and completion, with the seconds of startup, smoke and cache, warmup and
+  measurement.
+- `error_class` for a failed run (`scripts/failures.py`): the stage, a failure type such as
+  `failed-requests` or `gpu-out-of-memory`, whether a retry may help, and the line that shows it.
+
+Every job also writes `logs/run-<job>/job-event.json` when it ends (`scripts/job-event.py`, from
+the batch script's EXIT trap): the stage it reached, its timestamps and, for a failed job, the same
+failure class read from the job's logs. A job that fails before the benchmark starts, for example
+out of memory at startup, has no results manifest, so this is its only record.
 
 Benchmark initialization also creates `reproduction/` in the result directory. Its `vllm/`
 subdirectory contains byte-for-byte copies of every role/node YAML, `environment.json` contains

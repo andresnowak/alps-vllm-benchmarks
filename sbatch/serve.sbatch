@@ -156,6 +156,22 @@ SLURM_BATCH_SCRIPT="${LOGDIR}/submitted-batch-script.sbatch"
 # Archive those executed bytes; never use the spool path to locate the repository.
 cp -- "${BASH_SOURCE[0]}" "${SLURM_BATCH_SCRIPT}"
 status "job ${SLURM_JOB_ID} starting; submit_dir=${ROOT} logdir=${LOGDIR}"
+# Stage timestamps for the run record (benchmark.py, job-event.py).
+JOB_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export JOB_STARTED_AT
+JOB_STAGE=setup
+# On every exit, stop the serving steps (cleanup, once defined) and write
+# ${LOGDIR}/job-event.json: the stage reached, its timestamps and, after a failure, the failure
+# class and the log line that shows it. A job that fails before the benchmark has no other record.
+finish() {
+  local code=$?
+  trap - EXIT
+  if declare -F cleanup >/dev/null; then cleanup; fi
+  "${PY[@]}" "${ROOT}/scripts/job-event.py" --logdir "${LOGDIR}" --log-root "${ROOT}/logs" \
+    --stage "${JOB_STAGE}" --exit-code "${code}" || echo "job-event.py failed" >&2
+  exit "${code}"
+}
+trap finish EXIT
 SCENARIO_DIR="${LOGDIR}/scenario"
 mkdir -p "${SCENARIO_DIR}"
 EDF_ENV_FILE="${SCENARIO_DIR}/edf-environment.env"
@@ -182,7 +198,11 @@ rm -f "${JIT_CACHE_TRIGGER}"
 
 mapfile -t NODES < <(scontrol show hostnames "${SLURM_JOB_NODELIST}" | sort)
 HEAD_NODE="${NODES[0]}"
+# benchmark.py records the node list in the run topology.
+SLURM_NODELIST_EXPANDED="$(IFS=,; echo "${NODES[*]}")"
+export SLURM_NODELIST_EXPANDED
 HEAD_IP="$(getent hosts "${HEAD_NODE}" | awk 'NR == 1 {print $1}')"
+JOB_STAGE=scenario
 status "materializing scenario=${SCENARIO} platform=${PLATFORM}"
 HEAD_IP="${HEAD_IP:-${HEAD_NODE}}"
 # Addresses of all nodes in launch order; disaggregated roles coordinate from their own first node.
@@ -259,6 +279,7 @@ else
   WORKER_ARGS+=(--uenv="${UENV_REF}" --view="${UENV_VIEW}")
 fi
 
+JOB_STAGE=serving
 SERVE_PIDS=()
 
 # Launch the serving tasks, one per node.
@@ -315,7 +336,8 @@ cleanup() {
   kill "${SERVE_PIDS[@]}" 2>/dev/null || true
   wait "${SERVE_PIDS[@]}" 2>/dev/null || true
 }
-trap cleanup EXIT TERM INT
+# finish (the EXIT trap) also calls cleanup.
+trap cleanup TERM INT
 
 # Check that all serving and proxy processes are still running.
 serving_processes_alive() {
@@ -346,6 +368,7 @@ wait_for_health() {
   (( ready == 1 )) || { echo "${label} did not become ready; inspect ${LOGDIR}" >&2; return 1; }
 }
 
+JOB_STAGE=readiness
 if [[ "${SERVING_MODE}" == "disaggregated" ]]; then
   wait_for_health "http://${PREFILL_HEAD_IP}:${PREFILL_API_PORT}" "prefill instance" || exit 1
   wait_for_health "http://${DECODE_HEAD_IP}:${DECODE_API_PORT}" "decode instance" || exit 1
@@ -355,6 +378,8 @@ else
 fi
 
 status "server ready; url=${BASE_URL}"
+SERVER_READY_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export SERVER_READY_AT
 SMOKE_ARGS=(
   --base-url "${BASE_URL}"
   --model "${SERVED_MODEL_NAME:?scenario did not define served-model-name}"
@@ -365,12 +390,14 @@ if [[ -n "${SMOKE_INPUT_TOKENS:-}" ]]; then
   SMOKE_ARGS+=(--input-tokens "${SMOKE_INPUT_TOKENS}")
   SMOKE_ARGS+=(--max-tokens "${SMOKE_MAX_TOKENS:-16}")
 fi
+JOB_STAGE=smoke
 status "smoke request starting"
 "${PY[@]}" "${ROOT}/scripts/smoke-request.py" "${SMOKE_ARGS[@]}"
 status "smoke request complete; output=${LOGDIR}/completion.json"
 if [[ "${JIT_CACHE_MODE}" == "readwrite" && -z "${BENCHMARK_SUITE:-}" ]]; then
   # Benchmark jobs publish after their full-suite warmup. Jobs without a suite
   # have no later warmup boundary, so capture the smoke-initialized cache now.
+  JOB_STAGE=jit-cache
   status "JIT cache publication starting after smoke"
   touch "${JIT_CACHE_TRIGGER}"
   JIT_CACHE_EXPECTED_BUNDLES="${SLURM_NNODES}"
@@ -386,6 +413,7 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
   SUITE="${BENCHMARK_SUITE}"
   [[ "${SUITE}" = /* ]] || SUITE="${ROOT}/${SUITE}"
   [[ -f "${SUITE}" ]] || { echo "benchmark suite not found: ${SUITE}" >&2; exit 2; }
+  JOB_STAGE=benchmark
   status "benchmark suite starting; suite=${SUITE}"
   srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}" --cpus-per-task=72 \
     "${WORKER_ARGS[@]}" \

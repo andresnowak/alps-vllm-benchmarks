@@ -37,6 +37,7 @@ from script_utils import (
 import agentx
 import multi_turn
 import server_metrics
+from failures import classify
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARK_TEMPERATURE = 0.0
@@ -78,6 +79,17 @@ SUMMARY_FIELDS = (
     "server_p99_queue_ms",
     "server_mean_prefill_ms",
     "server_mean_decode_ms",
+)
+# Files of the serving path whose versions change results: the batch script, workers, proxy and
+# scenario resolver. Their hashes go in the run record and the setup fingerprint, so a run shows
+# which proxy it used even from an uncommitted tree.
+HARNESS_FILES = (
+    "sbatch/serve.sbatch",
+    "scripts/serve-worker.sh",
+    "scripts/proxy-worker.sh",
+    "scripts/pd-proxy.py",
+    "tools/vllm-proxy/mooncake_connector_proxy.py",
+    "scripts/scenario.py",
 )
 BENCHER_MEASURES = {
     "request_throughput": "request-throughput-req-per-sec",
@@ -916,6 +928,26 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+# Seconds between recorded stage timestamps; a stage with a missing end is left out.
+def stage_seconds(stages: dict[str, str | None]) -> dict[str, float]:
+    spans = {
+        "startup": ("job_started_at", "server_ready_at"),
+        "smoke_and_cache": ("server_ready_at", "benchmark_started_at"),
+        "warmup": ("benchmark_started_at", "warmup_completed_at"),
+        "measurement": ("measurement_started_at", "measurement_completed_at"),
+        "total": ("job_started_at", "completed_at"),
+    }
+    return {
+        name: round((datetime.fromisoformat(stages[end]) - datetime.fromisoformat(stages[start])).total_seconds(), 1)
+        for name, (start, end) in spans.items()
+        if stages.get(start) and stages.get(end)
+    }
+
+
 # Execute the benchmark suite and persist its complete run record.
 def main() -> int:
     args = parse_args()
@@ -1057,6 +1089,24 @@ def main() -> int:
         "suite": suite_identity,
     }
     experiment_fingerprint = canonical_sha256(experiment_identity)
+    harness = {
+        "files": {path: file_sha256(ROOT / path) for path in HARNESS_FILES},
+        # Unset means the pd-proxy.py default.
+        "pd_proxy_workers": os.getenv("PD_PROXY_WORKERS"),
+    }
+    # One setup (one curve): what is served and how, without the suite or the harness revision,
+    # so runs of the same setup with different suites or later commits share it. SemiAnalysis
+    # InferenceX keys its curves the same way (recipe without concurrency).
+    setup_fingerprint = canonical_sha256(
+        {
+            **{
+                key: experiment_identity[key]
+                for key in ("model", "runtime_backend", "image_ref", "image_digest", "platform",
+                            "edf_sha256", "scenario", "topology", "runtime")
+            },
+            "harness": harness,
+        }
+    )
     spec = slug(
         f"{model_tag}-{args.platform}-{nodes}n-{gpus_per_node}g-tp{tp_size}-"
         + (f"pp{pp_size}-" if pp_size > 1 else "")
@@ -1082,6 +1132,14 @@ def main() -> int:
         "created_at": timestamp.isoformat(),
         "experiment_fingerprint": experiment_fingerprint,
         "experiment_identity": experiment_identity,
+        "setup_fingerprint": setup_fingerprint,
+        "harness": harness,
+        # Exported by serve.sbatch; absent when benchmark.py runs on its own.
+        "stages": {
+            "job_started_at": os.getenv("JOB_STARTED_AT"),
+            "server_ready_at": os.getenv("SERVER_READY_AT"),
+            "benchmark_started_at": timestamp.isoformat(),
+        },
         "repository": repository,
         "hostname": socket.gethostname(),
         "model": model,
@@ -1128,6 +1186,7 @@ def main() -> int:
 
     summary: list[dict[str, Any]] = []
     bencher: dict[str, dict[str, dict[str, float]]] = {}
+    stage = "warmup"
     try:
         manifest["warmup"]["status"] = "running"
         atomic_json(output_dir / "manifest.json", manifest)
@@ -1205,7 +1264,7 @@ def main() -> int:
             )
             atomic_json(output_dir / "manifest.json", manifest)
         manifest["warmup"]["status"] = "complete"
-        manifest["warmup"]["completed_at"] = datetime.now(timezone.utc).isoformat()
+        manifest["warmup"]["completed_at"] = manifest["stages"]["warmup_completed_at"] = utc_now()
         atomic_json(output_dir / "manifest.json", manifest)
         log_status("full-suite warmup: complete")
         log_status(f"JIT cache publication phase: starting; mode={cache_mode}")
@@ -1247,6 +1306,8 @@ def main() -> int:
             f"invocations={sum(point['passes'] for point in points)}"
         )
 
+        stage = "measurement"
+        manifest["stages"]["measurement_started_at"] = utc_now()
         for repetition in range(1, passes + 1):
             for index, point in enumerate(points, start=1):
                 if repetition > point["passes"]:
@@ -1324,6 +1385,8 @@ def main() -> int:
                 )
                 atomic_json(output_dir / "manifest.json", manifest)
 
+        stage = "aggregation"
+        manifest["stages"]["measurement_completed_at"] = utc_now()
         log_status("measurements: complete; aggregating metrics")
         for point in points:
             aggregate, bencher_measures = aggregate_measurements(
@@ -1361,6 +1424,7 @@ def main() -> int:
             manifest["warmup"]["status"] = "failed"
         manifest["status"] = "failed"
         manifest["error"] = repr(error)
+        manifest["error_class"] = classify(stage, [("benchmark.py", repr(error))])
         manifest["artifacts"] = artifact_inventory(output_dir)
         atomic_json(output_dir / "manifest.json", manifest)
         raise
@@ -1381,10 +1445,12 @@ def main() -> int:
         }
     )
     manifest["status"] = "complete"
-    manifest["completed_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["completed_at"] = manifest["stages"]["completed_at"] = utc_now()
+    manifest["stage_seconds"] = stage_seconds(manifest["stages"])
     atomic_json(output_dir / "manifest.json", manifest)
     log_status(f"benchmark run {run_id}: complete; results={output_dir}")
     log_status(f"experiment fingerprint: {experiment_fingerprint}")
+    log_status(f"setup fingerprint: {setup_fingerprint}")
     log_status(f"record fingerprint: {manifest['record_fingerprint']}")
     return 0
 
