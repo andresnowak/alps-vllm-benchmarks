@@ -383,9 +383,9 @@ parameters:
   --benchmark-suite benchmarks/long-context.tsv --time 08:00:00
 ```
 
-Long-context points retain 128 requests and three repetitions so their p99 values have the same
-meaning as the standard suite; the explicit eight-hour allocation accounts for that measurement
-volume.
+Long-context points retain 128 requests so their p99 values have the same meaning as the
+standard suite. As random-token points they get one measured pass (see below); the eight-hour
+allocation was sized for three.
 
 ### Real-text prompts
 
@@ -541,10 +541,15 @@ at least 16 requests, without paying for statistically meaningful sample counts 
 phase. This full shape pass retains every suite shape and at least two scheduler waves; its
 diagnostic results are retained under `warmup/`.
 
-Measurement then runs three complete suite passes. `summary.tsv` reports the arithmetic mean and
-sample standard deviation of each run-level metric. `bencher.json` publishes that mean with
-`lower_value` and `upper_value` set to one sample standard deviation below and above it. The batch
-script requests four hours to accommodate the warmup and three separate timed passes.
+Measurement then runs each point's measured passes. Random-token points get one pass: from
+2026-11-20 to 2026-11-30, their total tok/s varied by a median 0.6% between passes (P90 4.7%,
+1,081 points). Real-text, multi-turn and AgentX points get `--repetitions` passes (default 3). A
+suite's optional `passes` column sets the count of one point. The passes run suite-wide: pass 2
+runs every point that has a second pass, and so on. `summary.tsv` reports the arithmetic mean and,
+with two passes or more, the sample standard deviation of each run-level metric (blank for one
+pass); `repetitions` is the point's pass count. `bencher.json` publishes that mean, with
+`lower_value` and `upper_value` one sample standard deviation below and above it when there is
+one.
 
 Around every warmup and measured invocation the harness also reads vLLM's `/metrics` from the
 engines (the server, or both roles in PD; the proxy has none) and keeps the difference. The

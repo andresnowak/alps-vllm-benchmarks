@@ -24,6 +24,7 @@ from benchmark import (
     load_benchmark_result,
     load_suite,
     make_warmup_point,
+    measured_passes,
     publish_jit_cache_after_warmup,
     resolve_datasets,
     run_bench_client,
@@ -83,6 +84,36 @@ class BenchmarkStatisticsTests(unittest.TestCase):
                 ValueError,
                 "warmup_prompts must reach concurrency",
             ):
+                load_suite(suite)
+
+    def test_one_pass_has_no_spread(self) -> None:
+        summary, bencher = aggregate_measurements(
+            "point", [{field: 10.0 for field in BENCHER_MEASURES}]
+        )
+
+        for field, measure in BENCHER_MEASURES.items():
+            self.assertEqual(summary[field], 10.0)
+            self.assertIsNone(summary[f"{field}_sample_stddev"])
+            self.assertEqual(bencher[measure], {"value": 10.0})
+
+    def test_random_token_points_default_to_one_pass(self) -> None:
+        self.assertEqual(measured_passes({"dataset": "random"}, 3), 1)
+        self.assertEqual(measured_passes({"dataset": "mixed"}, 3), 3)
+        self.assertEqual(measured_passes({"dataset": "chat", "driver": "multi-turn"}, 3), 3)
+        self.assertEqual(measured_passes({"driver": "agentx"}, 3), 3)
+        self.assertEqual(measured_passes({"dataset": "random", "passes": 2}, 3), 2)
+
+    def test_suite_passes_column(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            suite = Path(directory) / "suite.tsv"
+            header = "name\tscenario\tinput_len\toutput_len\tprompts\twarmup_prompts\tconcurrency\tpasses\n"
+            suite.write_text(header + "a\tdecode\t256\t128\t128\t16\t8\t2\nb\tdecode\t256\t128\t128\t16\t8\t\n")
+            points = load_suite(suite)
+            self.assertEqual(points[0]["passes"], 2)
+            self.assertNotIn("passes", points[1])
+
+            suite.write_text(header + "a\tdecode\t256\t128\t128\t16\t8\t0\n")
+            with self.assertRaisesRegex(ValueError, "passes must be at least 1"):
                 load_suite(suite)
 
     def test_repetitions_emit_mean_and_sample_standard_deviation(self) -> None:

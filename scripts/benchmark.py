@@ -113,6 +113,13 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
             # The optional driver column picks the client; empty means vllm bench serve.
             # Only multi-turn points carry a driver key, so other suites keep their identity.
             driver = (row.get("driver") or "").strip()
+            # The optional passes column sets the measured passes of the point; empty means the
+            # default of measured_passes. Only set points carry the key.
+            passes = (row.get("passes") or "").strip()
+            if passes:
+                point["passes"] = int(passes)
+                if point["passes"] < 1:
+                    raise ValueError(f"line {line}: passes must be at least 1")
             if driver == agentx.DRIVER:
                 del point["dataset"]
                 agentx.parse_row(row, point, line)
@@ -186,6 +193,17 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
     if not points:
         raise ValueError("suite contains no benchmark points")
     return points
+
+
+# Measured passes of a point: its passes column, else one pass for random-token points, else
+# `default` (--repetitions). Random-token points barely change between passes: total tok/s varied
+# by a median 0.6% (P90 4.7%) over 1,081 points of 78 runs from 2026-11-20 to 2026-11-30.
+def measured_passes(point: dict[str, Any], default: int) -> int:
+    if "passes" in point:
+        return point["passes"]
+    if not point.get("driver") and point.get("dataset") == RANDOM_DATASET:
+        return 1
+    return default
 
 
 # Real-text points read <dataset_dir>/<dataset>-in<input_len>.jsonl from scripts/make-dataset.py.
@@ -649,8 +667,8 @@ def aggregate_measurements(
     name: str,
     results: list[dict[str, Any]],
 ) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
-    if len(results) < 2:
-        raise ValueError(f"{name}: at least two measurement repetitions are required")
+    if not results:
+        raise ValueError(f"{name}: no measured passes")
     summary: dict[str, float] = {}
     bencher: dict[str, dict[str, float]] = {}
     for field, measure in BENCHER_MEASURES.items():
@@ -659,14 +677,15 @@ def aggregate_measurements(
         except KeyError as error:
             raise RuntimeError(f"{name}: vLLM result is missing {field}") from error
         mean = statistics.fmean(values)
-        sample_stddev = statistics.stdev(values)
+        # One pass has no spread: leave it blank rather than report zero.
+        sample_stddev = statistics.stdev(values) if len(values) > 1 else None
         summary[field] = mean
         summary[f"{field}_sample_stddev"] = sample_stddev
-        bencher[measure] = {
-            "value": mean,
-            "lower_value": mean - sample_stddev,
-            "upper_value": mean + sample_stddev,
-        }
+        bencher[measure] = {"value": mean}
+        if sample_stddev is not None:
+            bencher[measure].update(
+                lower_value=mean - sample_stddev, upper_value=mean + sample_stddev
+            )
     return summary, bencher
 
 
@@ -863,7 +882,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bencher-project", required=True)
     parser.add_argument("--bencher-testbed", required=True)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument(
+        "--repetitions",
+        type=int,
+        default=3,
+        help="measured passes of points that are not random tokens and set no passes column",
+    )
     parser.add_argument(
         "--client-cache",
         type=Path,
@@ -883,8 +907,8 @@ def parse_args() -> argparse.Namespace:
         help="seconds one multi-turn request may take before the tool gives up",
     )
     args = parser.parse_args()
-    if args.repetitions < 2:
-        parser.error("--repetitions must be at least 2")
+    if args.repetitions < 1:
+        parser.error("--repetitions must be at least 1")
     return args
 
 
@@ -897,6 +921,9 @@ def main() -> int:
     logdir = args.logdir.resolve()
     batch_script_path = args.batch_script.resolve()
     points = load_suite(suite_path)
+    for point in points:
+        point["passes"] = measured_passes(point, args.repetitions)
+    passes = max(point["passes"] for point in points)
     args.dataset_dir = args.dataset_dir.resolve()
     if args.api == "completions":
         chat_only = chat_only_points(points, args.dataset_dir)
@@ -985,6 +1012,7 @@ def main() -> int:
         ),
         "sha256": file_sha256(suite_path),
         "points": points,
+        # Each point records its own measured passes; this is the default for the others.
         "measurement_repetitions": args.repetitions,
         "measurement_warmups_per_repetition": args.warmups,
         "pre_measurement_warmup": {
@@ -1091,7 +1119,7 @@ def main() -> int:
     atomic_json(output_dir / "manifest.json", manifest)
     log_status(
         f"benchmark run {run_id}: starting; points={len(points)} "
-        f"warmup_passes=1 measurement_passes={args.repetitions}"
+        f"warmup_passes=1 measurement_passes={passes}"
     )
 
     summary: list[dict[str, Any]] = []
@@ -1211,17 +1239,19 @@ def main() -> int:
             manifest["points"].append(point_record)
         atomic_json(output_dir / "manifest.json", manifest)
         log_status(
-            f"measurements: starting; passes={args.repetitions} "
-            f"invocations={args.repetitions * len(points)}"
+            f"measurements: starting; passes={passes} "
+            f"invocations={sum(point['passes'] for point in points)}"
         )
 
-        for repetition in range(1, args.repetitions + 1):
+        for repetition in range(1, passes + 1):
             for index, point in enumerate(points, start=1):
+                if repetition > point["passes"]:
+                    continue
                 effective_input_len = point_records[point["name"]][
                     "effective_input_len"
                 ]
                 point_label = (
-                    f"measure pass {repetition}/{args.repetitions} "
+                    f"measure pass {repetition}/{point['passes']} "
                     f"point {index}/{len(points)} {point['name']}"
                 )
                 raw_file = (
@@ -1301,9 +1331,9 @@ def main() -> int:
                     "effective_input_len": point_records[point["name"]][
                         "effective_input_len"
                     ],
-                    "repetitions": args.repetitions,
+                    "repetitions": point["passes"],
                     "total_prompts": (
-                        point["prompts"] * args.repetitions
+                        point["prompts"] * point["passes"]
                         if "prompts" in point
                         else sum(int(m.get("completed", 0)) for m in measurements[point["name"]])
                     ),
