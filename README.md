@@ -516,11 +516,13 @@ on; `production` (512K context, prefix caching) does both:
 
 ```bash
 ./scripts/submit-serve.py --scenario production \
-  --benchmark-suite benchmarks/agentx.tsv --time 08:00:00
+  --benchmark-suite benchmarks/agentx.tsv --time 06:00:00
 ```
 
-Each point runs a 15-minute warmup and three 30-minute measured passes, so the three points take
-about five and a half hours, plus a few minutes for the first download (569 MB) and corpus rebuild. The
+Each point runs a 15-minute warmup and two 30-minute measured passes (`passes` 2 in the suite:
+over three passes on GLM-5.3, throughput varied by at most 0.4% and TTFT by 2-9%), so the three
+points take about three and three-quarter hours, plus a few minutes for the first download
+(569 MB) and corpus rebuild. The
 summary maps AIPerf's TTFT, inter-token latency and throughput onto the usual columns; the
 manifest keeps each pass's full `profile_export_aiperf.json`, with output tokens per second per
 session (interactivity) and AgentX's `submission_valid` flag.
@@ -544,7 +546,10 @@ diagnostic results are retained under `warmup/`.
 Measurement then runs each point's measured passes. Random-token points get one pass: from
 2026-11-20 to 2026-11-30, their total tok/s varied by a median 0.6% between passes (P90 4.7%,
 1,081 points). Real-text, multi-turn and AgentX points get `--repetitions` passes (default 3). A
-suite's optional `passes` column sets the count of one point. The passes run suite-wide: pass 2
+suite's optional `passes` column sets the count of one point: `standard.tsv` gives its `decode-*`
+points three, because PP layouts land on one of two TPOT levels per pass at 8 requests in flight
+(Chonk TP1×PP4 `decode-512`: 21.6, 15.1 and 15.1 ms, job 5447761), and `multi-turn.tsv` and
+`agentx.tsv` give their points two. The passes run suite-wide: pass 2
 runs every point that has a second pass, and so on. `summary.tsv` reports the arithmetic mean and,
 with two passes or more, the sample standard deviation of each run-level metric (blank for one
 pass); `repetitions` is the point's pass count. `bencher.json` publishes that mean, with

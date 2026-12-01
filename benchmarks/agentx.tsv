@@ -1,4 +1,4 @@
-name	scenario	driver	dataset	concurrency	duration	warmup_duration
-agentx-c1	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	1	1800	900
-agentx-c4	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	4	1800	900
-agentx-c8	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	8	1800	900
+name	scenario	driver	dataset	concurrency	duration	warmup_duration	passes
+agentx-c1	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	1	1800	900	2
+agentx-c4	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	4	1800	900	2
+agentx-c8	agentx	agentx	semianalysis_cc_traces_weka_062126_256k	8	1800	900	2

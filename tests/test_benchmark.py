@@ -57,6 +57,13 @@ class BenchmarkStatisticsTests(unittest.TestCase):
             self.assertEqual(warmup["prompts"], expected)
             self.assertEqual(warmup["measurement_prompts"], point["prompts"])
 
+    def test_standard_suite_repeats_only_the_decode_points(self) -> None:
+        points = load_suite(ROOT / "benchmarks" / "standard.tsv")
+
+        for point in points:
+            expected = 3 if point["name"].startswith("decode-") else 1
+            self.assertEqual(measured_passes(point, 3), expected, point["name"])
+
     def test_long_context_suite_targets_production_capacity(self) -> None:
         points = load_suite(ROOT / "benchmarks" / "long-context.tsv")
 

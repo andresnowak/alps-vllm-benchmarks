@@ -27,6 +27,7 @@ class AgentXSuiteTests(unittest.TestCase):
             self.assertNotIn("input_len", point)
             self.assertLess(point["warmup_duration"], point["duration"])
             self.assertGreaterEqual(point["warmup_duration"], agentx.MIN_DURATION)
+            self.assertEqual(point["passes"], 2)
 
     def test_rejects_a_row_without_duration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
