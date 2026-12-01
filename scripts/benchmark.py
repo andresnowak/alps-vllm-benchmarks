@@ -38,6 +38,7 @@ import agentx
 import multi_turn
 import server_metrics
 from failures import classify
+from validity import point_validity, run_validity
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARK_TEMPERATURE = 0.0
@@ -79,6 +80,8 @@ SUMMARY_FIELDS = (
     "server_p99_queue_ms",
     "server_mean_prefill_ms",
     "server_mean_decode_ms",
+    # Validity status and flag ids of the point (validity.py), e.g. "warn: overloaded".
+    "validity",
 )
 # Files of the serving path whose versions change results: the batch script, workers, proxy and
 # scenario resolver. Their hashes go in the run record and the setup fingerprint, so a run shows
@@ -1416,6 +1419,15 @@ def main() -> int:
                 }
                 for field in BENCHER_MEASURES
             }
+            validity = point_validity(
+                point, measurements[point["name"]], server_measures[point["name"]], queue_role
+            )
+            point_records[point["name"]]["validity"] = validity
+            flag_ids = ", ".join(item["id"] for item in validity["flags"])
+            summary[-1]["validity"] = f"{validity['status']}: {flag_ids}" if flag_ids else validity["status"]
+        manifest["validity"] = run_validity(
+            {name: record["validity"] for name, record in point_records.items()}
+        )
         atomic_json(output_dir / "manifest.json", manifest)
         log_status("metric aggregation: complete")
     except BaseException as error:
@@ -1451,6 +1463,7 @@ def main() -> int:
     log_status(f"benchmark run {run_id}: complete; results={output_dir}")
     log_status(f"experiment fingerprint: {experiment_fingerprint}")
     log_status(f"setup fingerprint: {setup_fingerprint}")
+    log_status(f"validity: {manifest['validity']['status']}")
     log_status(f"record fingerprint: {manifest['record_fingerprint']}")
     return 0
 

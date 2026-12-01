@@ -653,6 +653,12 @@ benchmark commands, cache status, and result hashes. It also records:
 - `stages` and `stage_seconds`: job start, server ready, benchmark start, warmup end, measurement
   start and end, and completion, with the seconds of startup, smoke and cache, warmup and
   measurement.
+- `validity` on each point and for the run (`scripts/validity.py`): `failed_requests` makes a
+  point invalid; `server_metrics_missing`, `overloaded` (served under 90% of the offered Poisson
+  rate), `slow_pass` (a pass over twice as long as the fastest), `rising_passes` (every pass
+  faster than the last: warmup too short) and `kv_hit_gap` (prefix-cache hits more than 25 points
+  under what a shared prefix allows) are warnings. `summary.tsv` has the status and flag ids in its
+  `validity` column.
 - `error_class` for a failed run (`scripts/failures.py`): the stage, a failure type such as
   `failed-requests` or `gpu-out-of-memory`, whether a retry may help, and the line that shows it.
 
