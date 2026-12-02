@@ -1,0 +1,4 @@
+{
+  "max_loop_nodes": 8,
+  "ttft_target_ms": 2000.0
+}
