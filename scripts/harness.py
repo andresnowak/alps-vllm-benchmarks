@@ -242,7 +242,8 @@ def check(record: dict[str, Any], done: dict[str, str],
         if written:
             written.unlink()
         return "invalid", {"reason": str(error)}
-    if key in done:
+    # A kernel proposal reruns a scenario after the code changes, so it is never a duplicate.
+    if key in done and record.get("kind") != "kernel":
         return "duplicate", {"run_id": done[key]}
     # The line stop and the kernel gate apply to the agent's proposals, at proposal time.
     by_agent = record.get("by", "user") != "user" and state is not None
@@ -345,7 +346,8 @@ def summary_line(record: dict[str, Any]) -> str:
 # The parent runs of an experiment, newest first, as (run id, experiment or None outside the loop);
 # the walk stops at a run outside the loop.
 def ancestors(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> Iterator[tuple[str, dict[str, Any] | None]]:
-    by_run = {r["run_id"]: r for r in state.values() if r.get("run_id")}
+    # A duplicate names the run it repeats; that run belongs to the experiment that made it.
+    by_run = {r["run_id"]: r for r in state.values() if r.get("run_id") and r["state"] != "duplicate"}
     parent, seen = record.get("parent"), set()
     while parent and parent not in seen:
         seen.add(parent)

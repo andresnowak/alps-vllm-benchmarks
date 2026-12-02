@@ -192,6 +192,12 @@ class LineTests(Base):
         self.assertIn("e0003 (diagnostic), e0002 (within noise)", self.state(refused)["reason"])
         self.assertEqual([self.state(e)["state"] for e in (allowed, user)], ["queued", "queued"])
 
+    def test_a_duplicate_does_not_take_the_place_of_the_run_it_repeats(self) -> None:
+        moving = self.line("c", "within noise", "moved the frontier")
+        harness.append(self.propose(parent=moving), "duplicate", run_id=moving)
+        lineage = [e["id"] for _, e in harness.ancestors({"parent": moving}, harness.experiments())]
+        self.assertEqual(lineage, ["e0002", "e0001"])
+
 
 class KernelTests(Base):
     def kernel(self, **evidence: object) -> str:
@@ -209,6 +215,17 @@ class KernelTests(Base):
         self.assertIn("not enough room", self.state(small)["reason"])
         self.assertIn("tried in this loop", self.state(untried)["reason"])
         self.assertEqual(self.state(good)["state"], "kernel-work")
+
+    def test_a_kernel_proposal_may_rerun_a_finished_scenario(self) -> None:
+        class Everything(dict):
+            def __contains__(self, key: object) -> bool:
+                return True
+
+            def __getitem__(self, key: object) -> str:
+                return "run-done"
+        record = self.state(self.propose(kind="kernel", by="user"))
+        self.assertEqual(harness.check(record, Everything())[0], "kernel-work")
+        self.assertEqual(harness.check(record | {"kind": "benchmark"}, Everything())[0], "duplicate")
 
     def test_open_writes_the_brief_starts_a_session_and_resumes_it(self) -> None:
         kernel = self.propose(kind="kernel", by="user")
