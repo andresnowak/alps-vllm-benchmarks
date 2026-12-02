@@ -53,5 +53,4 @@ For every target:
   much the floors allow.
 - Settings before layouts; layouts before kernel work.
 
-Use at most 8 nodes per job, and at most 8 nodes for all of the loop's jobs together. Prefer
-1- and 2-node layouts.
+Use at most 8 nodes per job, and at most 16 nodes for all of the loop's jobs together.

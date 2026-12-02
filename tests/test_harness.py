@@ -147,7 +147,7 @@ class SettingsTests(Base):
         harness.tick(submit=True)
         self.assertEqual(self.state(experiment)["reason"], "4 nodes > 1")
         harness.config_command(argparse.Namespace(key="max_loop_nodes", value="24"))
-        self.assertEqual(loop_config.changed(), {})  # a default is not kept in the file
+        self.assertEqual(loop_config.changed(), {"max_loop_nodes": 24})  # a value you set stays, even at its default
 
     def test_instructions_reach_the_prompt_and_child_proposals(self) -> None:
         harness.instructions_file().write_text("<!-- example -->\nOptimize the 20-40 band.\n")

@@ -3,8 +3,8 @@
 Every number the loop decides with (budgets, the frontier's noise level, when a line stops, the
 loop runner's limits) is a setting. Change one with `harness.py config KEY VALUE`, or when you
 start a loop with `harness.py loop --set KEY=VALUE`; `harness.py config` lists them all. The file
-holds only what you changed, and the driver reads it at every step, so a change applies to the
-next tick. The loop records the settings it starts with in the ledger.
+holds what you set (a value you set stays, even at its default), and the driver reads it at every
+step, so a change applies to the next tick. The loop records the settings it starts with in the ledger.
 """
 
 from __future__ import annotations
@@ -68,12 +68,12 @@ def settings() -> dict[str, Any]:
     return {key: default for key, (default, _) in DEFAULTS.items()} | changed()
 
 
-# Save settings; a value equal to its default is dropped from the file.
+# Save settings: every value set in the file or here stays, even one equal to its default, so the
+# file shows what you chose.
 def save(values: dict[str, Any]) -> None:
     merged = changed() | {key: valid(key, value) for key, value in values.items()}
-    kept = {key: value for key, value in merged.items() if value != DEFAULTS[key][0]}
     PATH.parent.mkdir(parents=True, exist_ok=True)
-    PATH.write_text(json.dumps(kept, indent=2) + "\n")
+    PATH.write_text(json.dumps(merged, indent=2) + "\n")
 
 
 # KEY=VALUE, VALUE as JSON (a bare word is a string).

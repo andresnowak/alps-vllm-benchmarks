@@ -96,7 +96,7 @@ They can narrow or redirect the work. They cannot lift the rules below: the driv
 
 ## Settings
 
-Every number the loop decides with is a setting (`scripts/loop_config.py`): node budgets, `min_gain`, `line_stop`, serving targets, judging suites, the agent, and when `loop` stops. `harness.py config` lists them with their defaults and meaning. Your values go to `harness/config.json`; the driver reads them at every step, and `loop` records them in the ledger when it starts.
+Every number the loop decides with is a setting (`scripts/loop_config.py`): node budgets, `min_gain`, `line_stop`, serving targets, judging suites, the agent, and when `loop` stops. `harness.py config` lists them with their defaults and meaning. Your values go to `harness/config.json` (a value you set stays there, even at its default; you can also edit the file); the driver reads them at every step, and `loop` records them in the ledger when it starts.
 
 ## Rules
 
