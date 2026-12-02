@@ -1,0 +1,5 @@
+name	scenario	driver	dataset	prompts	warmup_prompts	concurrency	passes
+rl-agentic-g16	rl-agentic	agentic-rollout	rl-agentic-32k	128	8		1
+rl-agentic-g32	rl-agentic	agentic-rollout	rl-agentic-32k	256	8		1
+rl-agentic-g64	rl-agentic	agentic-rollout	rl-agentic-32k	512	8		1
+rl-agentic-g64-a200	rl-agentic	agentic-rollout	rl-agentic-32k	512	8	200	1

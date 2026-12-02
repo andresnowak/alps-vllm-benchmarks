@@ -37,6 +37,7 @@ from script_utils import (
     root_dir,
     tokenize,
 )
+import agentic_rollout
 import agentx
 import multi_turn
 import profiling
@@ -162,8 +163,9 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 routing.parse_row(row, point, line)
                 points.append(point)
                 continue
-            if driver in (rollout.DRIVER, eval_replay.DRIVER):
-                (rollout if driver == rollout.DRIVER else eval_replay).parse_row(row, point, line)
+            if driver in (rollout.DRIVER, eval_replay.DRIVER, agentic_rollout.DRIVER):
+                {rollout.DRIVER: rollout, eval_replay.DRIVER: eval_replay,
+                 agentic_rollout.DRIVER: agentic_rollout}[driver].parse_row(row, point, line)
                 points.append(point)
                 continue
             if driver == multi_turn.DRIVER:
@@ -253,8 +255,8 @@ def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[st
     return [
         point["name"]
         for point in points
-        # Routing and eval points send raw /v1/completions requests, whatever the prompt file.
-        if point.get("driver") not in (routing.DRIVER, eval_replay.DRIVER)
+        # Routing, eval and agentic-rollout points send raw /v1/completions requests, whatever the prompt file.
+        if point.get("driver") not in (routing.DRIVER, eval_replay.DRIVER, agentic_rollout.DRIVER)
         and ((point.get("driver") and point.get("driver") != rollout.DRIVER)
              or (point.get("dataset", RANDOM_DATASET) != RANDOM_DATASET and not raw_text(point["dataset"])))
     ]
@@ -273,6 +275,16 @@ def resolve_datasets(points: list[dict[str, Any]], dataset_dir: Path) -> dict[st
             if not path.is_file():
                 raise ValueError(f"{point['name']}: {path} is missing")
             records[point["name"]] = {"file": path.name, "sha256": file_sha256(path), "build": eval_replay.build_info(dataset_dir, point)}
+            continue
+        if point.get("driver") == agentic_rollout.DRIVER:
+            path = agentic_rollout.episode_file(dataset_dir, point)
+            if not path.is_file():
+                raise ValueError(f"{point['name']}: {path} is missing")
+            build = agentic_rollout.build_info(dataset_dir, point)
+            agentic_rollout.check(point, build)
+            # The build's system prompt is in the file's build.json; the record keeps the statistics.
+            records[point["name"]] = {"file": path.name, "sha256": file_sha256(path),
+                                      "build": {k: v for k, v in build.items() if k != "system"}}
             continue
         if point.get("driver") == rollout.DRIVER:
             path = rollout.rollout_file(dataset_dir, point)
@@ -986,7 +998,7 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
         try:
             replay = profiling.replay_point(point)
             result_file = raw_dir / point["name"] / "profile-replay.json"
-            delay = profiling.ROLLOUT_DELAY if point.get("driver") == rollout.DRIVER else profiling.DELAY
+            delay = profiling.ROLLOUT_DELAY if point.get("driver") in (rollout.DRIVER, agentic_rollout.DRIVER) else profiling.DELAY
             if point.get("driver"):
                 # Its own driver, as the measured passes run it, with new prompts or conversations.
                 log_status(f"{label}: starting; replay with driver {point['driver']} profiler={profiler}")
@@ -1062,6 +1074,16 @@ def run_point(args: argparse.Namespace, point: dict[str, Any], raw_file: Path, l
         run_with_heartbeat(command, label)
         result, tokens = eval_replay.load_result(raw_file, point)
         return result, tokens, command, {"streams": result["streams"]}, raw_file
+    if point.get("driver") == agentic_rollout.DRIVER:
+        log_status(f"{label}: starting; episodes={point['prompts']} in flight={point['concurrency']} dataset={point['dataset']}")
+        path = agentic_rollout.episode_file(args.dataset_dir, point)
+        first = agentic_rollout.take(path, point["prompts"])
+        command = agentic_rollout.command(point, python=sys.executable, path=path, base_url=args.base_url,
+                                          model=args.served_model_name, result_file=raw_file, first=first,
+                                          timeout=args.multi_turn_request_timeout)
+        run_with_heartbeat(command, label)
+        result, tokens = agentic_rollout.load_result(raw_file, point)
+        return result, tokens, command, {"episodes": result["episodes"], "episode_range": [first, first + point["prompts"]]}, raw_file
     if point.get("driver") == rollout.DRIVER:
         log_status(f"{label}: starting; rollouts={point['prompts']} concurrency={point['concurrency']} dataset={point['dataset']}")
         result, tokens, command, extra = run_rollout(args, point, raw_file, label=bench_label,

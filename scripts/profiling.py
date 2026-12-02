@@ -39,7 +39,7 @@ NSYS_SECONDS = 5
 REQUESTS_PER_SLOT = 4
 # Drivers whose points a window can replay; AgentX replays last at least 15 minutes, routing points
 # collect routes and time nothing.
-DRIVERS = ("", "rollout", "multi-turn", "eval")
+DRIVERS = ("", "rollout", "multi-turn", "eval", "agentic-rollout")
 # Seconds of load before a rollout window opens: the step's contexts have grown by then, so the
 # window records the KV pressure of a long-generation step, not its first steps after the prompts.
 ROLLOUT_DELAY = 60
@@ -79,7 +79,7 @@ def chosen_points(points: list[dict[str, Any]], profiler: str | None) -> list[di
 # the window. A rollout point replays its whole step (fresh rows) and an eval point its warmup share
 # (questions the pass does not use); each driver takes new prompts or conversations.
 def replay_point(point: dict[str, Any]) -> dict[str, Any]:
-    if point.get("driver") == "rollout":
+    if point.get("driver") in ("rollout", "agentic-rollout"):
         return point
     if point.get("driver") == "eval":
         return {**point, "warmup": True}

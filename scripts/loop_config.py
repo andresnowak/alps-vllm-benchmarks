@@ -23,6 +23,7 @@ DEFAULTS: dict[str, tuple[Any, str]] = {
                        "chat": ["benchmarks/chat.tsv"],
                        "agentic": ["benchmarks/agentx.tsv", "benchmarks/agentic.tsv"],
                        "rl": ["benchmarks/rl-coding.tsv", "benchmarks/rl-reasoning.tsv"],
+                      "rl-agentic": ["benchmarks/rl-agentic.tsv"],
                        "eval": ["benchmarks/eval.tsv"]},
                       "suites whose request shapes judge each target; other shapes are diagnostics"),
     "ttft_target_ms": (1000.0, "a point counts on the frontier only with mean TTFT below this"),

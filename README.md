@@ -588,6 +588,20 @@ B=min-nodes-1+seqs-256+moe-triton+steps-16384+prefix-caching+chat-template-plain
 ./scripts/submit-serve.py --model-profile chonk-fp8 --scenario $B+context-64k --nodes 1 --benchmark-suite benchmarks/agentic.tsv
 ```
 
+### RL agentic: one step of coding-agent episodes
+
+`benchmarks/rl-agentic.tsv` (driver `agentic-rollout`, `scripts/agentic_rollout.py`) runs the
+generation of one GRPO step of a coding agent: coding tasks sampled 8 times, all episodes at once
+(one point caps them at 200 in flight, as an RL framework caps its sandboxes). An episode is a chain
+of turns on raw `/v1/completions` (base models need no chat template): the history, then exactly the
+turn's tokens at temperature 1; the tool runs for its tool time and its output joins the history.
+`scripts/make-agentic-rollouts.py --tokenizer <checkpoint> --out-dir datasets` builds the episodes:
+turns median 20 (cap 30, swiss-ai/rl-infra Harbor), generated tokens per turn median 300 and tool
+output median 250 (NeMo Gym SWE RL), tool time from the AgentX traces' gaps between turns (median
+2.0 s) plus test runs on 10% of the turns (median 15 s), a shared 5K system prompt, and a 32K
+context that ends 13% of the episodes early. The step ends with its slowest episode; the speed
+axis is 1000 / P99 TPOT, as for rollout points.
+
 ### Pretraining evals: a share of a real eval pass
 
 `benchmarks/eval.tsv` replays the pretraining evals as lm-evaluation-harness sends them to a vLLM

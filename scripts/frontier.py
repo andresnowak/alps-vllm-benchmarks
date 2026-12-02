@@ -81,7 +81,7 @@ def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         # Prefill-only points (one output token) have no per-user speed.
         if not mean or (point.get("validity") or {}).get("status") == "invalid" or not mean.get("mean_tpot_ms"):
             continue
-        if point.get("driver") in ("rollout", "eval"):
+        if point.get("driver") in ("rollout", "eval", "agentic-rollout"):
             user = 1000.0 / mean["p99_tpot_ms"]
         else:
             itl = p99_itl(manifest, point)
