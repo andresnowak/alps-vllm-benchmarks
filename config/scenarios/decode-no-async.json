@@ -1,0 +1,11 @@
+{
+  "id": "decode-no-async",
+  "description": "PD only: turn off async scheduling on the decode role (async-scheduling false). In vLLM's V1 runner, PP keeps pp_size batch-queue slots either way. With async on, the last PP stage broadcasts the sampled tokens every step, and ranks 0-2 spin 55-79% of kernel time in that broadcast (e0008 job 5508847, e0010 job 5510126). With async off, in-flight requests are skipped, so arrivals at different times can fill separate slots (micro-batches). Tests class L for the TP1 x PP4 decode role. Prefill is unchanged.",
+  "environment": {},
+  "server": {},
+  "role_server": {
+    "decode": {
+      "async-scheduling": false
+    }
+  }
+}

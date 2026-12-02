@@ -1,0 +1,9 @@
+{
+  "id": "pp-layer-partition-13-10-10-9",
+  "description": "Set VLLM_PP_LAYER_PARTITION=13,10,10,9 for Chonk (42 layers, first 3 dense) under PP4. vLLM's default 10,11,11,10 gives 7/11/11/10 MoE layers per stage, and stage 3 also holds the untied lm_head (200064 x 3584 BF16) and the sampler. 13,10,10,9 gives 10/10/10/9 MoE layers + lm_head. In e0010 (job 5510126, poisson-mixed r3 window) decode rank 3 computed 42 ms against 23-25 ms on ranks 0-2. e0001 and e0007 also found rank 3 the critical stage. Applies to every PP4 role (both PD roles here). Only for PP4 Chonk: the sum must equal 42.",
+  "environment": {
+    "VLLM_PP_LAYER_PARTITION": "13,10,10,9"
+  },
+  "server": {},
+  "role_server": {}
+}
