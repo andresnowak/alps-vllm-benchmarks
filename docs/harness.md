@@ -154,6 +154,7 @@ The targets and what each optimizes follow the profiles of [Benchmarking Workloa
   **diagnostic**: it gets no verdict.
 - A run **moved the frontier** when a judged point gains more than 5% at the same or a higher per-user speed. A point faster than all others counts only when it is more than 5% faster.
 - **RL target** (`rl-coding`, `rl-reasoning`, `driver=rollout`): no latency target; the speed axis is that of the slowest rollouts (1000 / P99 TPOT), which sets the step's tail and the samples' staleness, and output per GPU counts the whole step.
+- **Output check:** every run ends with one (`scripts/quality.py`, after the measured passes and profiles, so it never touches their timings), on a fixed file from `scripts/make-quality-set.py`: the log-probabilities of 32 long texts (coding problems with long reasoning answers and WildChat conversations, 2K-16K tokens; 266K tokens in all), read back with echo, and greedy GSM8K (500, 5-shot) and HumanEval (164, run against their tests). `frontier.py` compares it with the model's reference run (setting `quality_reference`, per model profile): mean |Δ logprob| per token, the share of tokens with the same most likely token, accuracy change and flipped questions. A run that fails (settings `quality_max_logprob_diff`, `quality_min_top1_agreement`, `quality_max_accuracy_drop`) can't move the frontier, and its points are no rival for other runs. Token equality is no test, since vLLM's results depend on the batch. The check belongs to the serving setup: a run without one (older runs) takes the newest check of the same model profile and scenario, which a short run on `benchmarks/quality.tsv` (a 1% share of the eval pass: raw completions, so base models run it) gives. Runs with simulated uniform routing are not checked.
 - **Score:** the mean output tok/s per GPU over 20-100 tok/s per user, before and after the run. **Bands** of 20 tok/s per user show where the curve is; a band with no measured point is where it is weakest known.
 
 ## Data a run leaves
@@ -161,6 +162,7 @@ The targets and what each optimizes follow the profiles of [Benchmarking Workloa
 | Data | Where | Path in the manifest |
 |---|---|---|
 | Run record | `results/<run>/` | |
+| Output check: per-token log-probabilities, answers, per-question results | `results/<run>/quality.json.gz` | `quality` |
 | Notes | `$NOTES_ROOT/<run>/`, default `notes/` | `notes` |
 | Profile traces and `summary.json` | `$PROFILE_ROOT/run-<job>/`, on Ritom | `profiles.dir` |
 | Raw expert routes (routing profile) | `$ROUTING_RAW_ROOT/<run>/`, on Ritom | per point `raw` |
@@ -181,6 +183,7 @@ Paths are stored as `{root_env, default_root, path}`, so you can move a folder a
 | `harness/instructions.md` | your instructions for the agent |
 | `scripts/harness_agent.py`, `scripts/harness-analysis-prompt.md` | agent models, prompt, answer check |
 | `scripts/frontier.py` | frontier and verdict |
+| `scripts/quality.py`, `scripts/make-quality-set.py`, `benchmarks/quality.tsv` | output check, its request file, a check-only suite |
 | `scripts/profiling.py`, `scripts/trace_summary.py` | profile windows and their summary |
 | `scripts/server_metrics.py`, `scripts/validity.py`, `scripts/failures.py` | server state, validity flags, failure classes |
 | `.agents/skills/benchmarking`, `.agents/skills/diagnosis` | what the agent knows |

@@ -61,4 +61,11 @@ For every target:
   much the floors allow.
 - Settings before layouts; layouts before kernel work.
 
+**Output check.** Every run ends with an output check (`scripts/quality.py`): log-probability
+drift on fixed long texts and greedy GSM8K and HumanEval accuracy, compared with the model's
+reference run. The frontier position shows it under `quality`. A run that fails it can't move the
+frontier, whatever its speed. A change that can alter the numerics (KV cache dtype, quantization,
+other kernels or backends) counts only when it passes: say in its proposal what drift you expect.
+To check an older setup without a check, propose its scenario on `benchmarks/quality.tsv`.
+
 Use at most 8 nodes per job, and at most 16 nodes for all of the loop's jobs together.

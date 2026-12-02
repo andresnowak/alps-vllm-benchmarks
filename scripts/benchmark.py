@@ -33,12 +33,14 @@ from script_utils import (
     canonical_sha256,
     file_sha256,
     NOTES,
+    UNIFORM_ROUTING,
     root_dir,
     tokenize,
 )
 import agentx
 import multi_turn
 import profiling
+import quality
 import routing
 import routing_analysis
 import eval_replay
@@ -1004,6 +1006,36 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
     manifest["stages"]["profile_completed_at"] = utc_now()
 
 
+# The output check (quality.py) after the measured passes and profiles, so it never touches their
+# timings; frontier.py compares it with the model's reference run. A failed check is recorded and
+# the run carries on. A routing-collect server (return-routed-experts) is not checked, and neither
+# is simulated uniform routing (routing-uniform): its outputs are not the model's.
+def check_quality(args: argparse.Namespace, points: list[dict[str, Any]], manifest: dict[str, Any], output_dir: Path) -> None:
+    path = quality.requests_file(args.dataset_dir)
+    if any(point.get("driver") == routing.DRIVER for point in points):
+        return
+    if UNIFORM_ROUTING in manifest["scenario"].get("components", []):
+        manifest["quality"] = {"skipped": "simulated uniform MoE routing"}
+        return
+    if not path.is_file():
+        manifest["quality"] = {"skipped": f"no {path.name} in {args.dataset_dir}"}
+        return
+    record: dict[str, Any] = {"file": quality.FILE, "requests": {"file": path.name, "sha256": file_sha256(path)}}
+    manifest["quality"] = record
+    manifest["stages"]["quality_started_at"] = utc_now()
+    log_status("output check: starting")
+    try:
+        run_with_heartbeat(quality.command(python=sys.executable, path=path, base_url=args.base_url,
+                                           model=args.served_model_name, result_file=output_dir / quality.FILE), "output check")
+        record.update(quality.summary(quality.load(output_dir / quality.FILE)))
+    except Exception as error:  # noqa: BLE001 - recorded; the run carries on
+        record["error"] = repr(error)
+    manifest["stages"]["quality_completed_at"] = utc_now()
+    log_status(f"output check: {'failed; ' + record['error'] if 'error' in record else 'complete'}; "
+               f"gsm8k={record.get('gsm8k')} humaneval={record.get('humaneval')} drift_tokens={record.get('drift_tokens')}")
+    atomic_json(output_dir / "manifest.json", manifest)
+
+
 # Prompt tokens per request as the server counts them: prompt, shared prefix and chat template.
 def effective_input_len(point: dict[str, Any], token_alignment: dict[str, Any]) -> int | None:
     if "input_len" not in point:
@@ -1125,6 +1157,7 @@ def stage_seconds(stages: dict[str, str | None]) -> dict[str, float]:
         "warmup": ("benchmark_started_at", "warmup_completed_at"),
         "measurement": ("measurement_started_at", "measurement_completed_at"),
         "profile": ("profile_started_at", "profile_completed_at"),
+        "quality": ("quality_started_at", "quality_completed_at"),
         "total": ("job_started_at", "completed_at"),
     }
     return {
@@ -1530,6 +1563,7 @@ def main() -> int:
         raise
 
     profile_run(args, points, manifest, output_dir, raw_dir, metric_urls)
+    check_quality(args, points, manifest, output_dir)
     with (output_dir / "summary.tsv").open("w", newline="") as stream:
         # Multi-turn rows carry columns that the summary does not list.
         writer = csv.DictWriter(

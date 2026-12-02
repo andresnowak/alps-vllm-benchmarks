@@ -14,10 +14,12 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+import quality
 from loop_config import settings
 from script_utils import DEFAULT_MODEL_PROFILE, UNIFORM_ROUTING
 
@@ -140,6 +142,43 @@ def bands(candidates: list[dict[str, Any]], config: dict[str, Any]) -> list[dict
     return rows
 
 
+def checked(manifest: dict[str, Any]) -> Path | None:
+    path = RESULTS / manifest["run_id"] / quality.FILE
+    return path if (manifest.get("quality") or {}).get("file") and path.is_file() else None
+
+
+@lru_cache(maxsize=256)
+def compared(path: Path, reference: Path) -> dict[str, Any]:
+    return quality.compare(quality.load(path), quality.load(reference))
+
+
+# The output check of a run's serving setup against its model's reference run (quality.py): its own
+# check, else the newest of another run of the same model profile and scenario.
+def quality_of(me: dict[str, Any], runs: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
+    profile, scenario = me["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE), me["scenario"].get("id")
+    reference_id = config["quality_reference"].get(profile)
+    if not reference_id:
+        return {"status": "no reference", "reasons": [f"no quality_reference for {profile}"]}
+    same = [m for m in [me, *sorted(runs, key=lambda m: m["run_id"], reverse=True)]
+            if m["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE) == profile and m["scenario"].get("id") == scenario]
+    mine = next(((m["run_id"], path) for m in same if (path := checked(m))), None)
+    reference = next((checked(m) for m in [me, *runs] if m["run_id"] == reference_id), None)
+    if mine is None or reference is None:
+        why = "no output check of this scenario" if mine is None else f"reference {reference_id} has no output check"
+        return {"status": "unchecked", "reasons": [why], "reference": reference_id}
+    if mine[0] == reference_id:
+        return {"status": "passed", "reasons": ["the reference run"], "from": reference_id, "reference": reference_id}
+    try:
+        why = quality.incomplete(quality.load(mine[1]), mine[0]) or quality.incomplete(quality.load(reference), reference_id)
+        comparison = None if why else compared(mine[1], reference)
+    except (OSError, EOFError, ValueError) as error:  # a damaged file: the setup is unchecked
+        why, comparison = f"unreadable check: {error!r}"[:300], None
+    if comparison is None:
+        return {"status": "unchecked", "reasons": [why], "from": mine[0], "reference": reference_id}
+    status, reasons = quality.judge(comparison, config)
+    return {"status": status, "reasons": reasons, "from": mine[0], "reference": reference_id, **comparison}
+
+
 # The shapes that judge a target: those of the runs of its suites (and of this run, if it is one).
 def judged_shapes(target: str | None, runs: list[dict[str, Any]], mine: dict[str, Any],
                   config: dict[str, Any]) -> set[str] | None:
@@ -169,6 +208,10 @@ def position(run_id: str, runs: list[dict[str, Any]] | None = None, target: str 
     runs = [m for m in (runs if runs is not None else manifests()) if m.get("status") == "complete"]
     me = next(m for m in runs if m["run_id"] == run_id)
     runs = [m for m in runs if m["run_id"] != run_id and model(m) == model(me)]
+    everything = runs
+    # A setup whose outputs failed the check is not a rival: its speed does not count.
+    runs = [m for m in runs if quality_of(m, everything, config)["status"] != "failed"]
+    checked_me = quality_of(me, everything, config)
     judged = judged_shapes(target, runs, me, config)
     my_shapes = {shape(point, me) for point in me["points"]}
     judging = judged is None or bool(my_shapes & judged)
@@ -193,10 +236,15 @@ def position(run_id: str, runs: list[dict[str, Any]] | None = None, target: str 
             "frontier": [{"point": f"{p['run_id']}:{p['point']}", "user_tok_s": round(p["user"], 1),
                           "out_tok_s_per_gpu": round(p["per_gpu"], 1), "gpus": p["gpus"]} for p in frontier(after)],
         }
+    verdict = verdict_of(judged_rows, judged_others, judging, config["min_gain"])
+    if verdict != "diagnostic" and checked_me["status"] == "failed":
+        verdict = "output check failed: " + "; ".join(checked_me["reasons"])  # never a move
+    elif verdict.startswith(("moved", "first run")) and checked_me["status"] == "unchecked":
+        verdict += f" (output check: {checked_me['reasons'][0]})"
     return {
         "run_id": run_id, "model": model(me), "target": target, "suite": me["suite"]["path"],
         "judging_suites": config["target_suites"].get(target), "score_range_user_tok_s": config["score_range"],
-        "min_gain": config["min_gain"], "verdict": verdict_of(judged_rows, judged_others, judging, config["min_gain"]), "points": rows, "shapes": shapes,
+        "min_gain": config["min_gain"], "verdict": verdict, "quality": checked_me, "points": rows, "shapes": shapes,
     }
 
 
