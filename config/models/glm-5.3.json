@@ -1,0 +1,7 @@
+{
+  "id": "glm-5.3",
+  "description": "GLM-5.3 (the default model; its server settings are in config/scenarios/baseline.json). Known to support an FP8 KV cache: vLLM's GLM-5.3 recipe serves it with --kv-cache-dtype fp8_e4m3 in the base command, and fp8 on 8xH200 (https://recipes.vllm.ai/zai-org/GLM-5.3, checked 2026-12-02). Not GLM-5.3-Flash, whose recipe reportedly asks for BF16 KV on Hopper.",
+  "constraints": {
+    "fp8_kv_cache": true
+  }
+}

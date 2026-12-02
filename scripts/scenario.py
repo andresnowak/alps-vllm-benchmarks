@@ -164,6 +164,19 @@ def check_disaggregated_layers(components: list[str], layer_keys: dict[str, set[
             )
 
 
+# The roles (server, or PD roles) of a resolved scenario that set an FP8 KV cache its model is not
+# known to support: none unless the model profile sets the constraint fp8_kv_cache. An FP8 KV cache
+# changes the outputs, and no model here has been shown to keep them (quality.py checks it).
+def unsupported_fp8_kv(resolved: dict[str, Any], model: str) -> list[str]:
+    server = resolved.get("server", {})
+    roles = {"server": server, **{role: deep_merge(server, deployment.get("server", {}))
+                                  for role, deployment in resolved.get("deployments", {}).items()}}
+    found = [role for role, settings in roles.items() if str(settings.get("kv-cache-dtype") or "auto").startswith("fp8")]
+    if not found or (load_model_layer(model)[0].get("constraints") or {}).get("fp8_kv_cache"):
+        return []
+    return found
+
+
 # A model profile's server layer, config/models/<model>.json, if the model has one. The default
 # model (GLM-5.3) has none: baseline.json holds its settings.
 def load_model_layer(model: str) -> tuple[dict[str, Any], Path | None]:

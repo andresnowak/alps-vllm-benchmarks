@@ -108,6 +108,7 @@ Every number the loop decides with is a setting (`scripts/loop_config.py`): node
 | Before submit | all checks again (a result may have come in since) |
 | Retriable failure | submitted `retries` more times |
 | New setting (`kind: layer`) | the driver writes the layer to `config/scenarios/` and runs it, no approval; settings only (`server`, `role_server`, `environment`), no layout, no code; commit it once its run passes (`git status` shows it) |
+| FP8 KV cache (`kv-cache-dtype` fp8, any role) | refused unless the model profile sets the constraint `fp8_kv_cache` (only `glm-5.3`, from vLLM's recipe); runs that used one are not rivals on the frontier and get the verdict `blocked` |
 | Random-token suite | the driver (and `submit-serve.py`) adds `routing-uniform`: uniform simulated MoE routing, since the router sends random tokens to a few catch-all experts; such runs are on their own frontier |
 | Sweep (`sweep`, `--sweep`) | `max-num-seqs` or `max-num-batched-tokens` for the prefill or decode role (or `server` without PD), at most `max_sweep` values; one layer run per value (`<role>-<setting>-<value>`), all with the same parent, so it does not extend a line. A sequence cap above 512 brings the CUDA graph sizes along; a decode role's step budget follows its cap. A value that does not take effect, or a step budget below the sequence cap, is refused |
 | A line (a run and its parents) | ends after `line_stop` runs in a row that did not move the frontier (diagnostics count as not moving); the agent must start from another run (`parent`) |

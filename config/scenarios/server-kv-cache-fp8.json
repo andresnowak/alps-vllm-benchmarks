@@ -1,0 +1,7 @@
+{
+  "id": "server-kv-cache-fp8",
+  "description": "Set vLLM KV cache dtype to FP8. Run 5514003 saturated BF16 KV and preempted 79 times at g64 with cap 128, while run 5514001 avoided preemption by imposing a lower admission cap. Test whether smaller attention KV retains the higher cap without that tail cost.",
+  "server": {
+    "kv-cache-dtype": "fp8"
+  }
+}

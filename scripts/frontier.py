@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import quality
+import scenario
 from loop_config import settings
 from script_utils import DEFAULT_MODEL_PROFILE, UNIFORM_ROUTING
 
@@ -179,6 +180,12 @@ def quality_of(me: dict[str, Any], runs: list[dict[str, Any]], config: dict[str,
     return {"status": status, "reasons": reasons, "from": mine[0], "reference": reference_id, **comparison}
 
 
+def blocked(manifest: dict[str, Any]) -> str | None:
+    profile = manifest["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE)
+    roles = scenario.unsupported_fp8_kv(manifest["scenario"], profile)
+    return f"FP8 KV cache ({', '.join(roles)}), which {profile} is not known to support" if roles else None
+
+
 # The shapes that judge a target: those of the runs of its suites (and of this run, if it is one).
 def judged_shapes(target: str | None, runs: list[dict[str, Any]], mine: dict[str, Any],
                   config: dict[str, Any]) -> set[str] | None:
@@ -209,8 +216,8 @@ def position(run_id: str, runs: list[dict[str, Any]] | None = None, target: str 
     me = next(m for m in runs if m["run_id"] == run_id)
     runs = [m for m in runs if m["run_id"] != run_id and model(m) == model(me)]
     everything = runs
-    # A setup whose outputs failed the check is not a rival: its speed does not count.
-    runs = [m for m in runs if quality_of(m, everything, config)["status"] != "failed"]
+    # A setup whose outputs failed the check, or that is blocked, is not a rival: its speed does not count.
+    runs = [m for m in runs if not blocked(m) and quality_of(m, everything, config)["status"] != "failed"]
     checked_me = quality_of(me, everything, config)
     judged = judged_shapes(target, runs, me, config)
     my_shapes = {shape(point, me) for point in me["points"]}
@@ -237,7 +244,9 @@ def position(run_id: str, runs: list[dict[str, Any]] | None = None, target: str 
                           "out_tok_s_per_gpu": round(p["per_gpu"], 1), "gpus": p["gpus"]} for p in frontier(after)],
         }
     verdict = verdict_of(judged_rows, judged_others, judging, config["min_gain"])
-    if verdict != "diagnostic" and checked_me["status"] == "failed":
+    if verdict != "diagnostic" and (why := blocked(me)):
+        verdict = f"blocked: {why}"  # never a move
+    elif verdict != "diagnostic" and checked_me["status"] == "failed":
         verdict = "output check failed: " + "; ".join(checked_me["reasons"])  # never a move
     elif verdict.startswith(("moved", "first run")) and checked_me["status"] == "unchecked":
         verdict += f" (output check: {checked_me['reasons'][0]})"

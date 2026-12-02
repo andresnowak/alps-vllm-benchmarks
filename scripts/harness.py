@@ -305,6 +305,9 @@ def check(record: dict[str, Any], done: dict[str, str],
             path, new = write_layer(record.get("layer"), record["scenario"])
             written = path if new else None
         resolved = resolve_scenario(record["scenario"], PLATFORM, record["model_profile"])
+        if fp8 := scenario.unsupported_fp8_kv(resolved, record["model_profile"]):
+            raise ValueError(f"FP8 KV cache ({', '.join(fp8)}) is blocked: {record['model_profile']} is not known to "
+                             "support it (model profile constraint fp8_kv_cache)")
         nodes = select_nodes(resolved, record.get("nodes"))
         suite = ROOT / record["suite"]
         key = identity(record["model_profile"], resolved["id"], file_sha256(suite), nodes)

@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import frontier
 import loop_config
 import quality
-from test_frontier import run
+import scenario
+from test_frontier import BASE, run
 
 LOGPROBS = [-0.5, -1.0, -2.0, -0.1]
 CONFIG = {"quality_max_logprob_diff": 0.02, "quality_min_top1_agreement": 0.99, "quality_max_accuracy_drop": 0.03}
@@ -124,6 +125,31 @@ class FrontierQualityTests(unittest.TestCase):
         self.assertEqual(frontier.quality_of(old, [ref, later], loop_config.settings())["from"], "b-check")
         bare = self.checked_run("bare", {"c16": (20.0, 2400.0)}, "other", None)
         self.assertIn("(output check: no output check of this scenario)", frontier.position("bare", [ref, bare])["verdict"])
+
+
+class Fp8KvBlockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = unittest.mock.patch.object(loop_config, "PATH", Path("/nonexistent/config.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_fp8_kv_cache_is_blocked_unless_the_model_is_known_to_support_it(self) -> None:
+        resolved = scenario.resolve_scenario("min-nodes-1+moe-triton+steps-16384+prefix-caching+server-kv-cache-fp8",
+                                             "cuda", "chonk-fp8")
+        self.assertEqual(scenario.unsupported_fp8_kv(resolved, "chonk-fp8"), ["server"])
+        pd = {"server": {}, "deployments": {"prefill": {"server": {}}, "decode": {"server": {"kv-cache-dtype": "fp8_e4m3"}}}}
+        self.assertEqual(scenario.unsupported_fp8_kv(pd, "chonk-fp8"), ["decode"])
+        self.assertEqual(scenario.unsupported_fp8_kv({"server": {"kv-cache-dtype": "auto"}}, "chonk-fp8"), [])
+        supported = ({"constraints": {"fp8_kv_cache": True}}, None)
+        with unittest.mock.patch.object(scenario, "load_model_layer", return_value=supported):
+            self.assertEqual(scenario.unsupported_fp8_kv(resolved, "chonk-fp8"), [])
+
+    def test_a_blocked_setup_neither_moves_the_frontier_nor_is_a_rival(self) -> None:
+        fast = run("fp8kv", {"c16": (20.0, 2400.0)})
+        fast["scenario"]["server"] = {"kv-cache-dtype": "fp8"}
+        self.assertTrue(frontier.position("fp8kv", [BASE, fast])["verdict"].startswith("blocked: FP8 KV cache"))
+        better = run("better", {"c16": (20.0, 2000.0)})
+        self.assertEqual(frontier.position("better", [BASE, fast, better])["verdict"], "moved the frontier")
 
 
 if __name__ == "__main__":

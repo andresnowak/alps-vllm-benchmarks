@@ -61,6 +61,11 @@ For every target:
   much the floors allow.
 - Settings before layouts; layouts before kernel work.
 
+**FP8 KV cache: blocked.** The driver refuses an FP8 KV cache (`kv-cache-dtype` fp8, any role)
+unless the model profile is known to support it (constraint `fp8_kv_cache`): only GLM-5.3 is.
+Earlier FP8 KV runs are not rivals on the frontier. Gain KV room in other ways (sequence caps,
+step budget, GPU memory share, layouts).
+
 **Output check.** Every run ends with an output check (`scripts/quality.py`): log-probability
 drift on fixed long texts and greedy GSM8K and HumanEval accuracy, compared with the model's
 reference run. The frontier position shows it under `quality`. A run that fails it can't move the
