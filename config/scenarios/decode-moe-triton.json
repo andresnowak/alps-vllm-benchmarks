@@ -1,0 +1,9 @@
+{
+  "id": "decode-moe-triton",
+  "description": "PD only: Triton MoE kernels in the decode role. A deployment's own server block wins over top-level layers, so moe-triton does not reach a role that sets deep_gemm (disaggregated-pd-pp4-decode-ep4); this role_server layer does. The EP all-gather path needs no DeepGEMM (only DeepEP HT/LL do). At about 2 tokens per expert, DeepGEMM's contiguous grouped GEMM pads each expert to 128 rows: in e0004 (job 5507969) the EP4 decode MoE took about 8.3 ms per step against a 2.5-4.9 ms bytes floor, and the single-node EP4 run with Triton MoE (job 5507053) was 1.5-3 ms per step faster at low batch.",
+  "role_server": {
+    "decode": {
+      "moe-backend": "triton"
+    }
+  }
+}

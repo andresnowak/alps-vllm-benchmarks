@@ -1,0 +1,11 @@
+{
+  "id": "decode-cudagraph-1024",
+  "description": "PD only: capture CUDA graphs for decode batches up to 1024 sequences in the decode role, instead of vLLM's default of 512 (min(2 x max-num-seqs, 512)). Compose with decode-seqs-1024. Under PP with async scheduling vLLM keeps one batch in flight, so a TP1 x PP4 decode engine runs the whole running set as one batch: in e0008 (job 5508847, poisson-decode) batches of 650-980 ran without graphs and decode throughput fell from 13.8k to 8-10k tok/s (step about 120 ms against about 62 ms from the TPOT fit). Graph capture takes more startup time and graph memory. A DP x EP decode role does not need it: each DP engine runs at most its own max-num-seqs.",
+  "role_server": {
+    "decode": {
+      "compilation-config": {
+        "max_cudagraph_capture_size": 1024
+      }
+    }
+  }
+}
