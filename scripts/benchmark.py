@@ -95,6 +95,8 @@ SUMMARY_FIELDS = (
     "server_preemptions",
     # Prefix cache hits / queries (tokens) where prompts are scheduled, over all passes.
     "server_prefix_cache_hit_rate",
+    # Busiest DP engine's mean running requests / the engines' mean (1.0 even) where requests decode.
+    "server_dp_imbalance",
     # Validity status and flag ids of the point (validity.py), e.g. "warn: overloaded".
     "validity",
 )
@@ -711,6 +713,7 @@ def server_summary(
         "server_max_kv_usage": over(decode_role, gauge("kv_usage", "max"), max),
         "server_mean_step_tokens": over(prompt_role, lambda row: (row.get("step_tokens") or {}).get("mean")),
         "server_preemptions": over(decode_role, lambda row: (row.get("counters") or {}).get("preemptions"), sum),
+        "server_dp_imbalance": over(decode_role, lambda row: (row.get("gauges") or {}).get("dp_imbalance"), max),
         "server_prefix_cache_hit_rate": server_metrics.hit_rate(
             [((record or {}).get(prompt_role) or {}).get("counters") or {} for record in records]),
     }
@@ -981,10 +984,18 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
         try:
             replay = profiling.replay_point(point)
             result_file = raw_dir / point["name"] / "profile-replay.json"
-            command = build_benchmark_command(args, replay, result_file, label=f"{point['name']}-profile", warmups=0)
-            log_status(f"{label}: starting; replay prompts={replay['prompts']} profiler={profiler}")
-            thread = profiling.window(urls, profiler, entry)
-            run_bench_client(command, label, result_file, replay["prompts"])
+            delay = profiling.ROLLOUT_DELAY if point.get("driver") == rollout.DRIVER else profiling.DELAY
+            if point.get("driver"):
+                # Its own driver, as the measured passes run it, with new prompts or conversations.
+                log_status(f"{label}: starting; replay with driver {point['driver']} profiler={profiler}")
+                thread = profiling.window(urls, profiler, entry, delay)
+                run_point(args, replay, result_file, label, f"{point['name']}-profile", seed=900,
+                          warmups=0, duration=point.get("warmup_duration"), effective=None)
+            else:
+                command = build_benchmark_command(args, replay, result_file, label=f"{point['name']}-profile", warmups=0)
+                log_status(f"{label}: starting; replay prompts={replay['prompts']} profiler={profiler}")
+                thread = profiling.window(urls, profiler, entry, delay)
+                run_bench_client(command, label, result_file, replay["prompts"])
             thread.join()
         except Exception as error:  # noqa: BLE001 - a failed window is recorded; the run carries on
             entry["error"] = repr(error)

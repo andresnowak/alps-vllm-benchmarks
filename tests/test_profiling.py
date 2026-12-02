@@ -44,6 +44,15 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(self.names("routing.tsv"), [])
         self.assertEqual(self.names("standard.tsv", None), [])
 
+    def test_driver_suites_are_profiled_with_their_own_driver_but_not_agentx(self) -> None:
+        self.assertEqual(self.names("rl-coding.tsv"), ["rl-coding-g8", "rl-coding-g64"])
+        self.assertEqual(self.names("chat.tsv"), ["chat-c16", "chat-c256"])
+        self.assertEqual(self.names("eval.tsv"), ["eval-c8", "eval-c64"])
+        self.assertEqual(self.names("agentx.tsv"), [])
+        rollout = load_suite(ROOT / "benchmarks" / "rl-coding.tsv")[0]
+        self.assertEqual(profiling.replay_point(rollout), rollout)  # the whole step, on fresh rows
+        self.assertTrue(profiling.replay_point(load_suite(ROOT / "benchmarks" / "eval.tsv")[0])["warmup"])
+
     def test_a_closed_loop_replay_outlasts_the_window(self) -> None:
         point = {"concurrency": 64, "prompts": 640, "warmup_prompts": 64}
         self.assertEqual(profiling.replay_point(point)["prompts"], 256)

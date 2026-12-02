@@ -640,14 +640,26 @@ scripts/make-rollouts.py --source math --tokenizer $T --median 5500 --sigma 0.9 
 
 Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA activity only); armed
 but idle it records nothing and costs nothing. After the last measured pass, `benchmark.py`
-replays the suite's lowest- and highest-load vllm bench points (`PROFILE_POINTS` names others, or
-`none`) and opens one window in each, once requests are running: every worker records
+replays the suite's lowest- and highest-load points (`PROFILE_POINTS` names others, or `none`) and
+opens one window in each, once requests are running. Driver points replay with their own driver
+and fresh prompts: a rollout point its whole step (the window opens after 60 s of load, when the
+contexts have grown), a multi-turn point fresh conversations, an eval point its warmup share;
+AgentX points are not profiled (a replay lasts at least 15 minutes). In each window every worker records
 `TORCH_PROFILE_STEPS` (20) engine steps, with kernels inside CUDA graphs, NCCL/DeepEP kernels and
 idle gaps, as one Chrome trace per rank (Perfetto opens them). The windows come last because after
 one, TTFT stays about 11% higher at low load. Traces go to `$PROFILE_ROOT/run-<job>/` (by default
 `/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/profiles`, gzipped after the run); the manifest's
 `profiles` records the path relative to that root, each window and any failure, which does not fail
 the run (`scripts/profiling.py`).
+
+`trace_summary.py` writes `summary.json` per run: per rank and window, busy time, idle gaps and
+kernel time by class, and first a comparison of the ranks of each window (`windows`). Fast ranks
+wait for a slow one inside the collective kernels, so a straggler shows as more compute and less
+communication: `compute` and `moe` give the slowest rank and its compute over the mean (1.0 even),
+`waiting_share` each rank's share of time in communication, and with pipeline stages
+`stage_compute_ms` and the slowest stage. The server metrics add the other kind of uneven work,
+uneven requests across DP engines: each engine's running and waiting requests and KV use, and
+`server_dp_imbalance` in `summary.tsv` (the busiest engine's mean running requests over the mean).
 
 For HBM bandwidth, SM and tensor-core activity and NVLink traffic, run a profiling job with
 `+nsys+nsys-gpu-metrics`: Nsight Systems wraps the servers and records one 5 s window on the

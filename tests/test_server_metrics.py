@@ -63,7 +63,14 @@ vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 1.0
 """
         with mock.patch.object(server_metrics, "urlopen", return_value=io.BytesIO(body)):
             values = server_metrics.gauges("http://server:8000")
-        self.assertEqual(values, {"running": 28.0, "waiting": 3.0, "kv_usage": 0.9, "waiting_by_reason": {"capacity": 3.0}})
+        self.assertEqual(values, {"running": 28.0, "waiting": 3.0, "kv_usage": 0.9, "waiting_by_reason": {"capacity": 3.0},
+                                  "engines": {"0": {"running": 16.0, "waiting": 3.0, "kv_usage": 0.4},
+                                              "1": {"running": 12.0, "kv_usage": 0.9}}})
+
+    def test_dp_imbalance_is_the_busiest_engine_over_the_mean(self) -> None:
+        engines = {"0": {"running": {"mean": 30.0, "max": 32.0}}, "1": {"running": {"mean": 10.0, "max": 12.0}}}
+        self.assertEqual(server_metrics.dp_imbalance(engines), 1.5)
+        self.assertIsNone(server_metrics.dp_imbalance({"0": engines["0"]}))
 
     def test_the_sampler_ignores_samples_before_the_load(self) -> None:
         idle = {"running": 0.0, "waiting": 0.0, "kv_usage": 0.0, "waiting_by_reason": {}}

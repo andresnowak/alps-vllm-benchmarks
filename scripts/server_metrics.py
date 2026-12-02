@@ -36,6 +36,7 @@ GAUGES = {"running": "vllm:num_requests_running", "waiting": "vllm:num_requests_
 KV_USAGE = "vllm:kv_cache_usage_perc"
 WAITING_BY_REASON = "vllm:num_requests_waiting_by_reason"
 _REASON = re.compile(r'reason="([^"]+)"')
+_ENGINE = re.compile(r'engine="([^"]+)"')
 SAMPLE_SECONDS = 1.0
 _LINE = re.compile(r"^([a-zA-Z_:][\w:]*)(\{[^}]*\})? (\S+)$")
 _LE = re.compile(r'le="([^"]+)"')
@@ -94,14 +95,18 @@ def scrape(url: str) -> dict[str, Any] | None:
     return {"histograms": histograms, "counters": counters}
 
 
-# The gauges of one server now; None if unreachable.
+# The gauges of one server now, and each engine's (DP rank's) running, waiting and KV use; None if
+# unreachable.
 def gauges(url: str) -> dict[str, Any] | None:
     found = series(url)
     if found is None:
         return None
-    values: dict[str, Any] = {key: 0.0 for key in GAUGES} | {"kv_usage": 0.0, "waiting_by_reason": {}}
+    values: dict[str, Any] = {key: 0.0 for key in GAUGES} | {"kv_usage": 0.0, "waiting_by_reason": {}, "engines": {}}
     names = {name: key for key, name in GAUGES.items()}
     for name, labels, value in found:
+        key = names.get(name, "kv_usage" if name == KV_USAGE else None)
+        if key and (engine := _ENGINE.search(labels)):
+            values["engines"].setdefault(engine[1], {})[key] = value
         if name in names:
             values[names[name]] += value
         elif name == KV_USAGE:
@@ -121,10 +126,20 @@ def _spread(values: list[float]) -> dict[str, float]:
     return {"mean": round(statistics.fmean(values), 3), "max": round(max(values), 3)}
 
 
+# How unevenly the engines (DP ranks) of a server carry the load: the busiest engine's mean running
+# requests over the mean of all engines (1.0 even), from per-engine spreads; None with one engine.
+def dp_imbalance(engines: dict[str, dict[str, dict[str, float]]]) -> float | None:
+    means = [e["running"]["mean"] for e in engines.values() if "running" in e]
+    if len(means) < 2 or not statistics.fmean(means):
+        return None
+    return round(max(means) / statistics.fmean(means), 3)
+
+
 class Sampler:
     """Read every server's gauges each SAMPLE_SECONDS until stop(); stop() returns, per role, the
-    mean and max of running and waiting requests, waiting by reason, and KV-cache use. Means use
-    only the samples with requests in the server, so the client's start-up does not dilute them."""
+    mean and max of running and waiting requests, waiting by reason, and KV-cache use, each engine's
+    (DP rank's) too, and how unevenly the engines carry the load. Means use only the samples with
+    requests in the server, so the client's start-up does not dilute them."""
 
     def __init__(self, urls: dict[str, str]) -> None:
         self.urls, self.samples = urls, {role: [] for role in urls}
@@ -150,10 +165,18 @@ class Sampler:
                 result[role] = None
                 continue
             reasons = sorted({reason for sample in samples for reason in sample["waiting_by_reason"]})
+            engines = {
+                engine: {key: _spread([s["engines"][engine][key] for s in samples
+                                       if key in s.get("engines", {}).get(engine, {})])
+                         for key in (*GAUGES, "kv_usage")
+                         if any(key in s.get("engines", {}).get(engine, {}) for s in samples)}
+                for engine in sorted({e for s in samples for e in s.get("engines", {})})
+            }
             result[role] = {
                 "samples": len(samples),
                 **{key: _spread([sample[key] for sample in samples]) for key in (*GAUGES, "kv_usage")},
                 "waiting_by_reason": {r: _spread([s["waiting_by_reason"].get(r, 0.0) for s in samples]) for r in reasons},
+                "engines": engines, "dp_imbalance": dp_imbalance(engines),
             }
         return result
 

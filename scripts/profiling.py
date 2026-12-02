@@ -4,7 +4,7 @@ Every server starts with vLLM's torch profiler armed (scripts/serve-worker.sh, T
 CUDA activity only): it records nothing until POST /start_profile, and armed but idle it cost no
 TTFT on Chonk PD. After the last measured pass, benchmark.py replays a few points (by default the
 lowest and the highest load) and opens one window in each: it waits until the server runs
-requests, waits DELAY seconds more, then calls /start_profile on every engine API server. Each
+requests, waits DELAY seconds more (ROLLOUT_DELAY for RL rollouts), then calls /start_profile on every engine API server. Each
 worker records TORCH_PROFILE_STEPS engine steps and stops by itself, writing one Chrome trace per
 rank (kernels inside CUDA graphs, NCCL/DeepEP kernels, idle gaps) under
 $PROFILE_ROOT/run-<job>/<role>-node<N>/torch/. The window comes last because once one has run,
@@ -37,6 +37,12 @@ LOAD_TIMEOUT = 180
 NSYS_SECONDS = 5
 # A replayed closed-loop point keeps this many requests per slot, so the load outlasts the window.
 REQUESTS_PER_SLOT = 4
+# Drivers whose points a window can replay; AgentX replays last at least 15 minutes, routing points
+# collect routes and time nothing.
+DRIVERS = ("", "rollout", "multi-turn", "eval")
+# Seconds of load before a rollout window opens: the step's contexts have grown by then, so the
+# window records the KV pressure of a long-generation step, not its first steps after the prompts.
+ROLLOUT_DELAY = 60
 
 
 # The profiler the servers carry: "nsys" (nsys layer: profiler-config cuda), "torch", or None.
@@ -47,13 +53,13 @@ def kind(scenario: dict[str, Any]) -> str | None:
 
 
 def load(point: dict[str, Any]) -> tuple[float, int]:
-    return point.get("request_rate", 0.0), point["concurrency"]
+    return point.get("request_rate", 0.0), point["prompts"] if point.get("driver") == "rollout" else point["concurrency"]
 
 
 # The points replayed with a window: PROFILE_POINTS (comma-separated names; "none" for none),
-# else the lowest- and the highest-load vllm bench points. nsys records one window: the last.
+# else the lowest- and the highest-load points a window can replay. nsys records one window: the last.
 def chosen_points(points: list[dict[str, Any]], profiler: str | None) -> list[dict[str, Any]]:
-    bench = [point for point in points if not point.get("driver")]
+    bench = [point for point in points if point.get("driver", "") in DRIVERS]
     if profiler is None or not bench:
         return []
     names = os.getenv("PROFILE_POINTS")
@@ -61,7 +67,7 @@ def chosen_points(points: list[dict[str, Any]], profiler: str | None) -> list[di
         wanted = [name for name in names.split(",") if name and name != "none"]
         unknown = set(wanted) - {point["name"] for point in bench}
         if unknown:
-            raise ValueError(f"PROFILE_POINTS names no vllm bench point of the suite: {', '.join(sorted(unknown))}")
+            raise ValueError(f"PROFILE_POINTS names no point of the suite a window can replay: {', '.join(sorted(unknown))}")
         chosen = [point for point in bench if point["name"] in wanted]
     else:
         low, high = min(bench, key=load), max(bench, key=load)
@@ -69,9 +75,14 @@ def chosen_points(points: list[dict[str, Any]], profiler: str | None) -> list[di
     return chosen[-1:] if profiler == "nsys" else chosen
 
 
-# The request volume of a replay: the warmup volume, raised for closed-loop points so that the
-# load lasts past the window.
+# The replay of a point: the warmup volume, raised for closed-loop points so that the load lasts past
+# the window. A rollout point replays its whole step (fresh rows) and an eval point its warmup share
+# (questions the pass does not use); each driver takes new prompts or conversations.
 def replay_point(point: dict[str, Any]) -> dict[str, Any]:
+    if point.get("driver") == "rollout":
+        return point
+    if point.get("driver") == "eval":
+        return {**point, "warmup": True}
     prompts = point["warmup_prompts"]
     if "request_rate" not in point:
         prompts = min(point["prompts"], max(prompts, REQUESTS_PER_SLOT * point["concurrency"]))
@@ -94,7 +105,7 @@ def post(urls: dict[str, str], path: str) -> dict[str, int | str]:
 
 # Open one window once the replay's requests run; the thread fills `record`. Torch windows stop
 # themselves after TORCH_PROFILE_STEPS steps; nsys windows stop after NSYS_SECONDS.
-def window(urls: dict[str, str], profiler: str, record: dict[str, Any]) -> threading.Thread:
+def window(urls: dict[str, str], profiler: str, record: dict[str, Any], delay: float = DELAY) -> threading.Thread:
     load_url = urls.get("decode") or next(iter(urls.values()))
 
     def run() -> None:
@@ -104,7 +115,7 @@ def window(urls: dict[str, str], profiler: str, record: dict[str, Any]) -> threa
                 record["error"] = f"no running requests within {LOAD_TIMEOUT} s"
                 return
             time.sleep(0.25)
-        time.sleep(DELAY)
+        time.sleep(delay)
         record["start"] = post(urls, "start_profile")
         if profiler == "nsys":
             time.sleep(NSYS_SECONDS)

@@ -34,6 +34,18 @@ class TraceSummaryTests(unittest.TestCase):
         self.assertEqual(trace["idle_gaps"], {"count": 1, "total_ms": 2.4, "max_ms": 2.4})
         self.assertEqual(trace["kernel_time_pct"], {"moe": 40.0, "communication": 40.0, "attention": 10.0, "gemm": 10.0})
 
+    def test_ranks_are_compared_per_window_and_stages_apart(self) -> None:
+        def trace(role: str, rank: str, stamp: int, compute: float, comm: float, moe: float) -> dict:
+            return {"file": f"/p/{role}-node0/torch/{rank}.{stamp}.pt.trace.json", "rank": rank,
+                    "compute_ms": compute, "communication_ms": comm, "moe_ms": moe}
+        ep = [trace("decode", f"dp{i}_pp0_tp0_ep{i}_rank0", 1, c, 12 - c, c / 2) for i, c in enumerate((8, 8, 10, 6))]
+        pp = [trace("prefill", f"dp0_pp{i}_tp0_ep0_rank{i}", 1, c, 1, 0) for i, c in enumerate((10, 14))]
+        decode, prefill = trace_summary.compare_ranks(ep + pp)
+        self.assertEqual(decode["compute"], {"max_over_mean": 1.25, "slowest": "dp2_pp0_tp0_ep2_rank0"})
+        self.assertEqual(decode["waiting_share"]["dp3_pp0_tp0_ep3_rank0"], 0.5)
+        self.assertEqual((prefill["slowest_stage"], prefill["stage_compute_ms"]), ("1", {"0": 10.0, "1": 14.0}))
+        self.assertNotIn("compute", prefill)
+
     def test_kernel_classes(self) -> None:
         cases = {"chunk_kda_fwd_kernel_h": "linear_attention", "deep_gemm::fp8_gemm_kernel": "gemm",
                  "void at::native::sbtopk::gatherTopK": "quant_routing", "_sssglu_and_mul_kernel": "other",
