@@ -1,0 +1,10 @@
+{
+  "id": "decode-seqs-1024",
+  "description": "PD only: let the decode role run 1024 sequences per engine (step budget 1024, as it never prefills) instead of 256. A TP x PP decode instance is one engine, so at 256 it queued everything past 256 in flight: Megachonk TP4 x PP4 decode reached 19.3k total tok/s at 256 and only 23.1k at 1024, with TTFT 38.7 s (job 5485633), while its KV cache held 4.49M tokens, about 2.9x what 1024 sequences of 1.5k tokens need. With pipeline parallelism each of the PP micro-batches carries about max-num-seqs / PP sequences, so they stay inside the CUDA graph sizes.",
+  "role_server": {
+    "decode": {
+      "max-num-seqs": 1024,
+      "max-num-batched-tokens": 1024
+    }
+  }
+}

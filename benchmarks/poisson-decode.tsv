@@ -1,0 +1,10 @@
+name	scenario	input_len	output_len	prompts	warmup_prompts	concurrency	request_rate
+poisson-decode-r5	decode	1024	512	300	256	2048	5
+poisson-decode-r10	decode	1024	512	600	256	2048	10
+poisson-decode-r15	decode	1024	512	900	256	2048	15
+poisson-decode-r20	decode	1024	512	1200	256	2048	20
+poisson-decode-r30	decode	1024	512	1800	256	2048	30
+poisson-decode-r40	decode	1024	512	2400	256	2048	40
+poisson-decode-r60	decode	1024	512	3600	256	2048	60
+poisson-decode-r80	decode	1024	512	4800	256	2048	80
+poisson-decode-r100	decode	1024	512	6000	256	2048	100

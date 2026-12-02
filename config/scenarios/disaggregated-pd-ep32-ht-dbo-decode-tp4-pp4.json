@@ -1,0 +1,71 @@
+{
+  "id": "disaggregated-pd-ep32-ht-dbo-decode-tp4-pp4",
+  "description": "Eight-node prefill and four-node decode deployments joined by Mooncake direct KV transfer. Prefill is the fastest Megachonk FP8 prefill setup of the prefill sweep (job 5451390): TP2 x DP16 (EP32) with DeepEP high-throughput, DeepGEMM MoE, dual batch overlap, 4096-token steps, 64 sequences per engine and GPU memory share 0.80 (see gpu-mem-80). Decode is one TP4 x PP4 instance (one pipeline stage per node, EP4 inside the node, as baseline-tp4-pp4) with Triton MoE and 256 sequences, as the TP4 x PP4 setups of the decode sweep; it never prefills, so its step budget equals its sequence cap. Compose with uccl-cfg-megachonk-n1024 for the tuned prefill all-to-all configs. Needs an image with Mooncake (the Apertus2 v0.31 image since 25dffe54).",
+  "mode": "disaggregated",
+  "constraints": {
+    "platforms": ["cuda"]
+  },
+  "features": {
+    "external_kv_transfer": true,
+    "disaggregated_prefill_decode": "mooncake",
+    "moe_backend": "prefill deep_gemm, decode triton",
+    "dual_batch_overlap": "prefill",
+    "pipeline_parallel": "decode 4"
+  },
+  "environment": {
+    "FI_PROVIDER": "cxi",
+    "UCCL_EP_TRANSPORT": "cxi",
+    "FI_CXI_ENABLE_WRITEDATA": "1",
+    "UCCL_EP_CPU_TIMEOUT_SECS": "600",
+    "UCCL_EP_DISPATCH_CONFIG": "20,16,512,16,1024",
+    "UCCL_EP_COMBINE_CONFIG": "20,1,512,16,512",
+    "VLLM_DEEPEP_BUFFER_SIZE_MB": "1024",
+    "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": "120"
+  },
+  "deployments": {
+    "prefill": {
+      "nodes": 8,
+      "tensor_parallel_size": 2,
+      "api_port": 8100,
+      "rpc_port": 13345,
+      "bootstrap_port": 8998,
+      "server": {
+        "all2all-backend": "deepep_high_throughput",
+        "moe-backend": "deep_gemm",
+        "enable-dbo": true,
+        "max-num-batched-tokens": 4096,
+        "max-num-seqs": 64,
+        "gpu-memory-utilization": 0.8,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_producer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "decode": {
+      "nodes": 4,
+      "tensor_parallel_size": 4,
+      "pipeline_parallel_size": 4,
+      "api_port": 8200,
+      "rpc_port": 13346,
+      "server": {
+        "moe-backend": "triton",
+        "max-num-seqs": 256,
+        "max-num-batched-tokens": 256,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_consumer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "proxy": {
+      "port": 8000
+    }
+  }
+}

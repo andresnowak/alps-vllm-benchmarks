@@ -1,0 +1,66 @@
+{
+  "id": "disaggregated-pd-pp4-decode-pp4",
+  "description": "One-node prefill and one-node decode deployments joined by Mooncake direct KV transfer, for Chonk FP8, with pipeline parallelism in both roles. Prefill is as disaggregated-pd-pp4-decode-ep4: one TP1 x PP4 instance with Triton MoE, 256 sequences and 8192-token steps; in the decode sweep a one-node prefill gave the same decode results as the four-node EP16 prefill (jobs 5485637 and 5485636). Decode is one TP1 x PP4 instance with Triton MoE and 256 sequences, as disaggregated-pd-ep16-ht-dbo-decode-tp1-pp4; compose with decode-seqs-1024 to compare it with the EP4 decode at the same number of sequences. No DeepEP, so no UCCL layer. It sets min_nodes 1 because the baseline's 4-node minimum does not apply. Run it with benchmarks/pareto-decode-c1024.tsv. Needs an image with Mooncake (the Apertus2 v0.31 image since 25dffe54).",
+  "mode": "disaggregated",
+  "constraints": {
+    "platforms": [
+      "cuda"
+    ],
+    "min_nodes": 1
+  },
+  "features": {
+    "external_kv_transfer": true,
+    "disaggregated_prefill_decode": "mooncake",
+    "moe_backend": "triton",
+    "pipeline_parallel": "prefill 4, decode 4"
+  },
+  "environment": {
+    "FI_PROVIDER": "cxi",
+    "FI_CXI_ENABLE_WRITEDATA": "1",
+    "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": "120"
+  },
+  "deployments": {
+    "prefill": {
+      "nodes": 1,
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 4,
+      "api_port": 8100,
+      "rpc_port": 13345,
+      "bootstrap_port": 8998,
+      "server": {
+        "moe-backend": "triton",
+        "max-num-seqs": 256,
+        "max-num-batched-tokens": 8192,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_producer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "decode": {
+      "nodes": 1,
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 4,
+      "api_port": 8200,
+      "rpc_port": 13346,
+      "server": {
+        "moe-backend": "triton",
+        "max-num-seqs": 256,
+        "max-num-batched-tokens": 256,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_consumer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "proxy": {
+      "port": 8000
+    }
+  }
+}

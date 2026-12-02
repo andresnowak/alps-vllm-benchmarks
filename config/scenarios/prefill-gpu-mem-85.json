@@ -1,0 +1,9 @@
+{
+  "id": "prefill-gpu-mem-85",
+  "description": "PD only: GPU memory share 0.85 for the prefill role instead of 0.80. A prefill server keeps each request's KV blocks until the decode pulls them, so its KV cache bounds how many requests are between prefill and decode. Megachonk TP2 x DP8 EP16 prefill at 0.80 had 2.5 GiB of KV per GPU (40-69k tokens per engine, about 440 1k-token requests in all), it was 90-98% full with up to 1400 requests waiting at 40 req/s (job 5492527). 0.85 adds about 4.7 GiB per GPU and keeps the room that gpu-mem-80 leaves for the DeepGEMM warmup workspace (4.67 GiB, job 5449974).",
+  "role_server": {
+    "prefill": {
+      "gpu-memory-utilization": 0.85
+    }
+  }
+}

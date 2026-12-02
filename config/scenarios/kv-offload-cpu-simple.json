@@ -1,0 +1,16 @@
+{
+  "id": "kv-offload-cpu-simple",
+  "description": "vLLM native KV offload to CPU memory through SimpleCPUOffloadConnector (VLLM_USE_SIMPLE_KV_OFFLOAD=1): each rank pins kv-offloading-size / world size, here 800 GiB / 16 = 50 GiB per rank, 200 GiB per node for the 4-node TP4 x PP4 engine. vLLM 0.31 sizes the scheduler's CPU pool from PP stage 0 only, but each stage sizes its own pool from its own bytes per block; a stage with a smaller pool gets block ids past its buffer and segfaults in cuMemcpyBatchAsync (job 5457904: PP1 and PP2 under the default 19,20,20,19 split; fixed upstream in vLLM PR #52921). VLLM_PP_LAYER_PARTITION=20,20,19,19 gives PP0 the largest bytes per block for 78-layer GLM-5.3, so its pool is the smallest; valid only for GLM-5.3 at PP4. Use it with +prefix-caching.",
+  "server": {
+    "kv-offloading-size": 800,
+    "kv-offloading-backend": "native"
+  },
+  "environment": {
+    "VLLM_USE_SIMPLE_KV_OFFLOAD": "1",
+    "VLLM_PP_LAYER_PARTITION": "20,20,19,19"
+  },
+  "features": {
+    "kv_cpu_offload": "native-simple-200gib-per-node",
+    "pp_layer_partition": "20-20-19-19"
+  }
+}

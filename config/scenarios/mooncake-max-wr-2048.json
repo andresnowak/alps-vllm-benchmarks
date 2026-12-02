@@ -1,0 +1,7 @@
+{
+  "id": "mooncake-max-wr-2048",
+  "description": "Compose after a disaggregated-pd scenario: raise Mooncake's CXI send window (MC_MAX_WR, default 256) to 2048. Mooncake 0.3.13.post1 CXI admits at most MC_MAX_WR writes in flight per device context; a transfer that finds the window full spins for 100,000 thread yields (tens of ms) and then fails its slices with no retry ('CXI submitSlicesOnPeer: timed out waiting for CQ drain', then 'Sending ... failed (ret=-1)'), so the decode gets no KV and the client an empty stream (job 5485635, 1 of 2048 requests at 1024 in flight). Above the libfabric TX queue depth, fi_write returns -FI_EAGAIN instead, and Mooncake retries that until it posts. 2048 stays below the 4096-entry completion queue (MC_MAX_CQE_PER_CTX).",
+  "environment": {
+    "MC_MAX_WR": "2048"
+  }
+}

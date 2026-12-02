@@ -1,0 +1,63 @@
+{
+  "id": "disaggregated-pd-ep4-decode-ep4",
+  "description": "One-node prefill and one-node decode deployments joined by Mooncake direct KV transfer, for Chonk FP8. Both roles are TP1 x DP4 (EP4) on one node with the default all-gather/reduce-scatter all-to-all and DeepGEMM (DeepEP does not run at Chonk's hidden size 1792). Prefill has four independent engines with 64 sequences and 8192-token steps each, so it has no pipeline bubbles. On the decode sweep it matched TP1 x PP4 prefill (disaggregated-pd-pp4-decode-ep4) at every point: 39.3k against 39.1k total tok/s at 1024 in flight (job 5489504). Decode is as in disaggregated-pd-pp4-decode-ep4: 256 sequences per engine, 1024 in all. It sets min_nodes 1 because the baseline's 4-node minimum does not apply to two nodes. Run it with benchmarks/pareto-decode-c1024.tsv. Needs an image with Mooncake (the Apertus2 v0.31 image since 25dffe54).",
+  "mode": "disaggregated",
+  "constraints": {
+    "platforms": [
+      "cuda"
+    ],
+    "min_nodes": 1
+  },
+  "features": {
+    "external_kv_transfer": true,
+    "disaggregated_prefill_decode": "mooncake",
+    "moe_backend": "deep_gemm"
+  },
+  "environment": {
+    "FI_PROVIDER": "cxi",
+    "FI_CXI_ENABLE_WRITEDATA": "1",
+    "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": "120"
+  },
+  "deployments": {
+    "prefill": {
+      "nodes": 1,
+      "tensor_parallel_size": 1,
+      "api_port": 8100,
+      "rpc_port": 13345,
+      "bootstrap_port": 8998,
+      "server": {
+        "moe-backend": "deep_gemm",
+        "max-num-seqs": 64,
+        "max-num-batched-tokens": 8192,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_producer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "decode": {
+      "nodes": 1,
+      "tensor_parallel_size": 1,
+      "api_port": 8200,
+      "rpc_port": 13346,
+      "server": {
+        "moe-backend": "deep_gemm",
+        "max-num-seqs": 256,
+        "max-num-batched-tokens": 256,
+        "kv-transfer-config": {
+          "kv_connector": "MooncakeConnector",
+          "kv_role": "kv_consumer",
+          "kv_connector_extra_config": {
+            "mooncake_protocol": "cxi"
+          }
+        }
+      }
+    },
+    "proxy": {
+      "port": 8000
+    }
+  }
+}
