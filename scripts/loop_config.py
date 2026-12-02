@@ -32,6 +32,7 @@ DEFAULTS: dict[str, tuple[Any, str]] = {
     "max_user_nodes": (64, "your running nodes, all jobs; the loop never goes past it"),
     "retries": (1, "times a retriable failure is submitted again"),
     "max_proposals": (2, "proposals per analysis"),
+    "max_sweep": (4, "values in one sweep proposal (each value is one run)"),
     "kernel_min_gap": (1.5, "an agent's kernel proposal needs a part at least this far above its floor"),
     "agent": ("opus-5.5", "the analysis agent (harness_agent.AGENTS)"),
     "effort": ("medium", "the agent's thinking effort"),

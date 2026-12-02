@@ -77,6 +77,17 @@ point's value: that is where the frontier is weakest known.
   `scenario`. The driver writes it to config/scenarios/ and runs it like a benchmark, without
   approval. Settings only: a new layout (topology, deployments) or anything that needs code is
   not a layer. The description says what it sets, why, and which run showed the need.
+- The engine limits are main knobs, as important as the layout: `max-num-batched-tokens` (the
+  step budget: how a prompt is chunked, TTFT against prefill throughput and ITL) and
+  `max-num-seqs` (how many requests run at once: KV use, output per GPU against ITL), per role
+  in PD. A layout is judged fairly only at good values for this workload: sweep them on each new
+  layout or workload before you call it better or worse, and again when the bottleneck is class
+  A, B, C or D. Sweep with `sweep`: {{role: prefill | decode | server (no PD), setting:
+  max-num-seqs | max-num-batched-tokens, values: [at most {max_sweep} integers]}}. One sweep
+  proposal is one run per value, each with the same parent, so it counts as one proposal and
+  does not extend the line. The driver writes each value as a layer (`<role>-<setting>-<value>`,
+  replacing an earlier one of the same role and setting): a sequence cap above 512 brings the
+  CUDA graph sizes along, and a decode role's step budget follows its cap.
 - A change that needs new code (a kernel, a library or vLLM change) is `kind: kernel`. The loop
   does not run it: a person does it in an interactive session, so make its hypothesis a brief
   for them: what to change, which measurement shows the need, and the gain the floors allow.
@@ -101,6 +112,6 @@ Do not put timestamps in the notes; the driver adds them. Return only JSON with 
 - `verdict`: one line, against the parent and the frontier.
 - `bottleneck`: the class from the diagnosis skill (e.g. "F. HBM-bound decode") and one line why.
 - `proposals`: list of {{target, model_profile, scenario, suite, nodes (or null), parent (or
-  null: this run), hypothesis, kind, layer, evidence}}; `layer` is null except for `kind: layer`; `evidence` is null except for
+  null: this run), hypothesis, kind, layer, sweep, evidence}}; `layer` is null except for `kind: layer`; `sweep` is null except for a sweep (then kind is benchmark and scenario is the base without the swept value); `evidence` is null except for
   kernel work, where it is {{bottleneck, floor_gap, profiled_run, tried}}. For kernel work, scenario and suite name the benchmark to run after the change.
 - `stop`: true to end this line of experiments; `stop_reason`: why.

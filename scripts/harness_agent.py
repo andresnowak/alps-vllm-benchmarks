@@ -56,6 +56,11 @@ def schema(max_proposals: int) -> dict[str, Any]:
                         "id": {"type": "string"}, "description": {"type": "string"}, "server": {"type": "object"},
                         "role_server": {"type": "object"}, "environment": {"type": "object"},
                     }},
+                    "sweep": {"type": ["object", "null"], "properties": {
+                        "role": {"enum": ["server", "prefill", "decode"]},
+                        "setting": {"enum": ["max-num-seqs", "max-num-batched-tokens"]},
+                        "values": {"type": "array", "items": {"type": "integer"}},
+                    }},
                     "evidence": {"type": ["object", "null"], "properties": {
                         "bottleneck": {"type": "string"}, "floor_gap": {"type": "number"},
                         "profiled_run": {"type": "string"}, "tried": {"type": "array", "items": {"type": "string"}},
@@ -127,7 +132,7 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         profile_summary=profile_summary(manifest),
         lineage="\n".join(f"  - {line}" for line in lineage) or "  (no parent: this run starts the line)",
         max_loop_nodes=config["max_loop_nodes"], kernel_min_gap=config["kernel_min_gap"],
-        line_stop=config["line_stop"], max_proposals=config["max_proposals"], instructions=instructions, ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
+        line_stop=config["line_stop"], max_proposals=config["max_proposals"], max_sweep=config["max_sweep"], instructions=instructions, ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
     )
 
 

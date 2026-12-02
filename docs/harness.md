@@ -73,7 +73,7 @@ analysis can run again with `harness analyze`.
 
 | Command | What it does |
 |---|---|
-| `harness.py propose --model-profile P --scenario S --suite F --target general\|agentic --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel` are optional) |
+| `harness.py propose --model-profile P --scenario S --suite F --target general\|agentic --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` are optional) |
 | `harness.py loop [--set KEY=VALUE ...]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. Run it with `nohup` |
 | `harness.py config [KEY VALUE]` | List the settings, or change one |
 | `harness.py tick` | Collect, check, and print what it would submit |
@@ -108,6 +108,7 @@ Every number the loop decides with is a setting (`scripts/loop_config.py`): node
 | Before submit | all checks again (a result may have come in since) |
 | Retriable failure | submitted `retries` more times |
 | New setting (`kind: layer`) | the driver writes the layer to `config/scenarios/` and runs it, no approval; settings only (`server`, `role_server`, `environment`), no layout, no code; commit it once its run passes (`git status` shows it) |
+| Sweep (`sweep`, `--sweep`) | `max-num-seqs` or `max-num-batched-tokens` for the prefill or decode role (or `server` without PD), at most `max_sweep` values; one layer run per value (`<role>-<setting>-<value>`), all with the same parent, so it does not extend a line. A sequence cap above 512 brings the CUDA graph sizes along; a decode role's step budget follows its cap. A value that does not take effect, or a step budget below the sequence cap, is refused |
 | A line (a run and its parents) | ends after `line_stop` runs in a row that did not move the frontier (diagnostics count as not moving); the agent must start from another run (`parent`) |
 | Kernel or library work | never run by the loop; an interactive session that you steer |
 | Agent kernel proposal, gate | a profiled run, a floor gap of at least `kernel_min_gap`, and setting or layout changes already tried |

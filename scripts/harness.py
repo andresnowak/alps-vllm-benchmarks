@@ -226,9 +226,72 @@ def write_layer(layer: Any, scenario_id: str) -> tuple[Path, bool]:
     return path, True
 
 
+SWEEP_SETTINGS = ("max-num-seqs", "max-num-batched-tokens")
+SWEEP_ROLES = ("server", "prefill", "decode")  # server: a scenario without PD roles
+DEFAULT_CAPTURE = 512  # vLLM captures CUDA graphs up to min(2 x max-num-seqs, 512) by default
+
+
+# The settings layer of one sweep value. A sequence cap above the default CUDA graph sizes brings
+# them along; in a PD decode role, which never prefills, the step budget follows the cap.
+def sweep_layer(role: str, setting: str, value: int) -> dict[str, Any]:
+    server: dict[str, Any] = {setting: value}
+    if setting == "max-num-seqs":
+        if role == "decode":
+            server["max-num-batched-tokens"] = value
+        if value > DEFAULT_CAPTURE:
+            server["compilation-config"] = {"max_cudagraph_capture_size": value}
+    where = "the server" if role == "server" else f"the {role} role"
+    return {"id": f"{role}-{setting}-{value}", "description": f"Sweep layer: {setting} {value} for {where}"
+            + (", with CUDA graphs up to it" if "compilation-config" in server else "")
+            + (" and the same step budget (decode never prefills)" if role == "decode" and setting == "max-num-seqs" else "")
+            + ". Written by the harness for a sweep proposal.",
+            **({"server": server} if role == "server" else {"role_server": {role: server}})}
+
+
+# A sweep proposal ({role, setting, values}) becomes one layer proposal per value, all with the
+# same parent, so a sweep does not extend a line. A value replaces an earlier sweep layer of the
+# same role and setting in the scenario.
+def expand_sweep(proposal: dict[str, Any]) -> list[dict[str, Any]]:
+    sweep = proposal.get("sweep")
+    if not sweep:
+        return [proposal]
+    role, setting, values = sweep.get("role"), sweep.get("setting"), sweep.get("values")
+    limit = loop_config.settings()["max_sweep"]
+    if role not in SWEEP_ROLES or setting not in SWEEP_SETTINGS:
+        raise ValueError(f"a sweep sets {' or '.join(SWEEP_SETTINGS)} for one of {', '.join(SWEEP_ROLES)}")
+    if (not isinstance(values, list) or not 1 <= len(values) <= limit or len(set(values)) != len(values)
+            or not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in values)):
+        raise ValueError(f"a sweep has 1 to {limit} different positive integer values (setting max_sweep)")
+    prefix = f"{role}-{setting}-"
+    base = [c for c in proposal["scenario"].split("+") if not (c.startswith(prefix) and c[len(prefix):].isdigit())]
+    rest = {k: v for k, v in proposal.items() if k != "sweep"}
+    return [{**rest, "kind": "layer", "layer": sweep_layer(role, setting, value),
+             "scenario": "+".join([*base, f"{prefix}{value}"]), "swept": {"role": role, "setting": setting, "value": value},
+             "hypothesis": f"{proposal['hypothesis']}\n\n(Sweep of {role} {setting} over {values}; this run: {value}.)"}
+            for value in values]
+
+
+# Add a proposal, or its sweep runs; a sweep that is not valid is recorded and refused at check.
+def add_proposals(fields: dict[str, Any]) -> list[str]:
+    try:
+        expanded = expand_sweep(fields)
+    except ValueError as error:
+        expanded = [{**fields, "refused": str(error)}]
+    return [add_proposal(proposal) for proposal in expanded]
+
+
+# The engine settings a role runs with: the role's server over the scenario's.
+def engine(resolved: dict[str, Any], role: str) -> dict[str, Any]:
+    if role == "server":
+        return resolved["server"]
+    return scenario.deep_merge(resolved["server"], resolved.get("deployments", {}).get(role, {}).get("server", {}))
+
+
 # Resolve a proposal into its node count and identity, or say why it cannot run.
 def check(record: dict[str, Any], done: dict[str, str],
           state: dict[str, dict[str, Any]] | None = None) -> tuple[str, dict[str, Any]]:
+    if record.get("refused"):
+        return "invalid", {"reason": record["refused"]}
     written = None
     try:
         if record.get("kind") == "layer":
@@ -238,6 +301,16 @@ def check(record: dict[str, Any], done: dict[str, str],
         nodes = select_nodes(resolved, record.get("nodes"))
         suite = ROOT / record["suite"]
         key = identity(record["model_profile"], resolved["id"], file_sha256(suite), nodes)
+        swept = record.get("swept")
+        if swept:
+            settings = engine(resolved, swept["role"])
+            # A PD scenario takes its settings per role; one without roles has only the server's.
+            wrong_mode = (swept["role"] == "server") == (resolved.get("mode") == "disaggregated")
+            if wrong_mode or settings.get(swept["setting"]) != swept["value"]:
+                raise ValueError(f"{swept['role']} {swept['setting']} {swept['value']} does not take effect in {resolved['id']}")
+            if int(settings["max-num-batched-tokens"]) < int(settings["max-num-seqs"]):
+                raise ValueError(f"max-num-batched-tokens {settings['max-num-batched-tokens']} is below "
+                                 f"max-num-seqs {settings['max-num-seqs']}; vLLM needs at least as many")
     except (OSError, ValueError, KeyError) as error:
         if written:
             written.unlink()
@@ -412,9 +485,9 @@ def analyze_run(experiment: str, agent: str | None = None, effort: str | None = 
                      f"{result['notes'].strip()}\n")
     with locked():
         # A proposal extends this run unless it names another run of the results as its parent.
-        ids = [add_proposal({**proposal, "by": agent, "instructions": record.get("instructions"),
-                             "parent": proposal["parent"] if (RESULTS / str(proposal.get("parent"))).is_dir() else record["run_id"]})
-               for proposal in result["proposals"]]
+        ids = [experiment_id for proposal in result["proposals"] for experiment_id in add_proposals(
+            {**proposal, "by": agent, "instructions": record.get("instructions"),
+             "parent": proposal["parent"] if (RESULTS / str(proposal.get("parent"))).is_dir() else record["run_id"]})]
         append(experiment, "analyzed", agent=agent, effort=effort, verdict=result["verdict"],
                bottleneck=result["bottleneck"], stop=result["stop"], stop_reason=result.get("stop_reason"),
                proposals=ids, notes=str(notes), meta=result.get("_meta"), instructions_sha256=canonical_sha256(told))
@@ -447,9 +520,14 @@ def propose(args: argparse.Namespace) -> None:
     fields = {k: v for k, v in vars(args).items() if k not in ("command", "func")}
     if fields.get("layer"):
         fields["layer"] = json.loads(Path(fields["layer"]).read_text())
+    if fields.get("sweep"):
+        name, sep, values = fields["sweep"].partition("=")
+        role, _, setting = name.rpartition(".")
+        if not sep:
+            raise SystemExit("--sweep ROLE.SETTING=V1,V2,... (e.g. decode.max-num-seqs=256,512,1024)")
+        fields["sweep"] = {"role": role or "server", "setting": setting, "values": [int(v) for v in values.split(",")]}
     with locked():
-        experiment = add_proposal(fields)
-    print(experiment)
+        print("\n".join(add_proposals(fields)))
 
 
 BRIEF = """# Kernel work {id}
@@ -642,6 +720,8 @@ def main() -> int:
     p.add_argument("--kind", choices=harness_agent.KINDS, default="benchmark")
     p.add_argument("--layer", help="kind layer: a JSON settings layer; the driver writes it to config/scenarios/")
     p.add_argument("--instructions", help="for this line: what you want; its child proposals inherit it")
+    p.add_argument("--sweep", help="ROLE.SETTING=V1,V2,...: one run per value of max-num-seqs or max-num-batched-tokens "
+                                   "for the prefill or decode role (or server, without PD), e.g. decode.max-num-seqs=256,512,1024")
     p.set_defaults(func=propose)
     d = sub.add_parser("adopt")
     d.add_argument("run_id")

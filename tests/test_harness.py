@@ -246,9 +246,7 @@ LAYER = {"id": "test-layer", "description": "Triton MoE in the decode role.",
          "role_server": {"decode": {"moe-backend": "triton"}}}
 
 
-class LayerTests(Base):
-    SCENARIO = "disaggregated-pd-pp4-decode-pp4+test-layer"
-
+class ScenarioBase(Base):
     def setUp(self) -> None:
         super().setUp()
         # A copy of config/ (links) with its own scenarios folder, so written layers stay out of the repository.
@@ -264,6 +262,10 @@ class LayerTests(Base):
                    "MODEL_DIR": root / "config/models"}
         for name, value in patches.items():
             self.enterContext(mock.patch.object(harness.scenario, name, value))
+
+
+class LayerTests(ScenarioBase):
+    SCENARIO = "disaggregated-pd-pp4-decode-pp4+test-layer"
 
     def layer(self, layer: dict, scenario: str = SCENARIO) -> str:
         path = harness.LEDGER.parent / f"layer-{len(harness.experiments())}.json"
@@ -294,6 +296,40 @@ class LayerTests(Base):
         self.assertIn("does not use layer", self.state(unused)["reason"])
         self.assertIn("role_server", self.state(no_role)["reason"])
         self.assertFalse((self.dir / "test-layer.json").exists())
+
+
+class SweepTests(ScenarioBase):
+    PD = "disaggregated-pd-pp4-decode-pp4"
+
+    def sweep(self, sweep: str, scenario: str = PD) -> list[str]:
+        before = len(harness.experiments())
+        self.propose(scenario=scenario, model_profile="chonk-fp8", sweep=sweep, parent="run-a")
+        return [f"e{n:04d}" for n in range(before + 1, len(harness.experiments()) + 1)]
+
+    def test_a_sweep_is_one_layer_run_per_value_with_the_same_parent(self) -> None:
+        runs = self.sweep("decode.max-num-seqs=256,768")
+        harness.tick(submit=False)
+        self.assertEqual([self.state(e)["state"] for e in runs], ["queued", "queued"])
+        self.assertEqual([self.state(e)["scenario"] for e in runs],
+                         [f"{self.PD}+decode-max-num-seqs-256", f"{self.PD}+decode-max-num-seqs-768"])
+        self.assertEqual({self.state(e)["parent"] for e in runs}, {"run-a"})
+        # Above 512 the CUDA graph sizes follow, and a decode role's step budget follows its cap.
+        written = json.loads((self.dir / "decode-max-num-seqs-768.json").read_text())["role_server"]["decode"]
+        self.assertEqual(written, {"max-num-seqs": 768, "max-num-batched-tokens": 768,
+                                   "compilation-config": {"max_cudagraph_capture_size": 768}})
+
+    def test_a_value_replaces_an_earlier_sweep_layer_of_the_same_setting(self) -> None:
+        [run] = self.sweep("decode.max-num-seqs=512", scenario=f"{self.PD}+decode-max-num-seqs-256")
+        self.assertEqual(self.state(run)["scenario"], f"{self.PD}+decode-max-num-seqs-512")
+
+    def test_values_that_cannot_take_effect_are_refused(self) -> None:
+        server, low, many = (self.sweep("server.max-num-seqs=64")[0], self.sweep("prefill.max-num-batched-tokens=8")[0],
+                             self.sweep("decode.max-num-seqs=1,2,3,4,5")[0])
+        harness.tick(submit=False)
+        self.assertIn("does not take effect", self.state(server)["reason"])
+        self.assertIn("below max-num-seqs", self.state(low)["reason"])
+        self.assertIn("1 to 4", self.state(many)["reason"])
+        self.assertFalse((self.dir / "server-max-num-seqs-64.json").exists())
 
 
 if __name__ == "__main__":
