@@ -94,6 +94,28 @@ Tell the agent what you want, in plain words:
 
 They can narrow or redirect the work. They cannot lift the rules below: the driver enforces those.
 
+## Loop folders
+
+Each loop has its own folder, chosen with `HARNESS_DIR` (default `harness/`): its ledger, settings
+(`config.json`), instructions and lock. The same program runs every loop; only these change.
+
+```bash
+HARNESS_DIR=harness/chonk-rl-coding ./scripts/harness.py status
+HARNESS_DIR=harness/chonk-rl-agentic ./scripts/harness.py loop   # start a loop
+```
+
+| Folder | Model | Target |
+|---|---|---|
+| `harness/` | chonk-fp8 | general (the first loop) |
+| `harness/megachonk-eval/` | megachonk (BF16) | eval |
+| `harness/chonk-rl-coding/` | chonk-fp8 | rl (rl-coding) |
+| `harness/chonk-rl-agentic/` | chonk-fp8 | rl-agentic |
+
+The agent (Pi or Claude Code) sees the other loops' ledgers in its prompt and may read them and
+their runs' notes when another loop measured what it needs. It follows only its own loop's
+instructions: Claude Code is denied the other `instructions.md` files; for Pi, which has no
+per-file rules, the prompt says so.
+
 ## Settings
 
 Every number the loop decides with is a setting (`scripts/loop_config.py`): node budgets, `min_gain`, `line_stop`, serving targets, judging suites, the agent, and when `loop` stops. `harness.py config` lists them with their defaults and meaning. Your values go to `harness/config.json` (a value you set stays there, even at its default; you can also edit the file); the driver reads them at every step, and `loop` records them in the ledger when it starts.

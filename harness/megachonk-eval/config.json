@@ -1,0 +1,8 @@
+{
+  "agent": "sol-6.2",
+  "effort": "high",
+  "max_loop_nodes": 16,
+  "target_suites": {
+    "eval": ["benchmarks/eval.tsv"]
+  }
+}

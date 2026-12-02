@@ -1,0 +1,12 @@
+{
+  "agent": "sol-6.2",
+  "effort": "high",
+  "max_loop_nodes": 16,
+  "target_suites": {
+    "rl-agentic": [
+      "benchmarks/rl-agentic.tsv"
+    ]
+  },
+  "quality_max_logprob_diff": 0.05,
+  "quality_min_top1_agreement": 0.975
+}
