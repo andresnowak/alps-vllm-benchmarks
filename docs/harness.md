@@ -136,7 +136,7 @@ What the agent gets:
 | Your instructions | `harness/instructions.md` and the line's `--instructions` |
 | The run | manifest, `summary.tsv`, raw results, logs, model checkpoint |
 | Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`) |
-| Server state | queue, prefill and decode times; running and waiting requests; KV use; tokens per step; preemptions |
+| Server state | queue, prefill and decode times; running and waiting requests; KV use; tokens per step; preemptions; prefix cache hit rate (`server_prefix_cache_hit_rate`, also per point in the manifest) |
 | Frontier position | `frontier.py` |
 | History | every experiment with its verdict; the lineage of parent runs with their notes |
 | What it may propose | model profiles, scenario layers, suites, budget rules |

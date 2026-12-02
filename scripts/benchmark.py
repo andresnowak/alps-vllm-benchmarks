@@ -91,6 +91,8 @@ SUMMARY_FIELDS = (
     "server_max_kv_usage",
     "server_mean_step_tokens",
     "server_preemptions",
+    # Prefix cache hits / queries (tokens) where prompts are scheduled, over all passes.
+    "server_prefix_cache_hit_rate",
     # Validity status and flag ids of the point (validity.py), e.g. "warn: overloaded".
     "validity",
 )
@@ -662,6 +664,8 @@ def server_summary(
         "server_max_kv_usage": over(decode_role, gauge("kv_usage", "max"), max),
         "server_mean_step_tokens": over(prompt_role, lambda row: (row.get("step_tokens") or {}).get("mean")),
         "server_preemptions": over(decode_role, lambda row: (row.get("counters") or {}).get("preemptions"), sum),
+        "server_prefix_cache_hit_rate": server_metrics.hit_rate(
+            [((record or {}).get(prompt_role) or {}).get("counters") or {} for record in records]),
     }
 
 
@@ -1437,6 +1441,7 @@ def main() -> int:
                 point, measurements[point["name"]], server_measures[point["name"]], queue_role
             )
             point_records[point["name"]]["validity"] = validity
+            point_records[point["name"]]["prefix_cache_hit_rate"] = summary[-1]["server_prefix_cache_hit_rate"]
             flag_ids = ", ".join(item["id"] for item in validity["flags"])
             summary[-1]["validity"] = f"{validity['status']}: {flag_ids}" if flag_ids else validity["status"]
         manifest["validity"] = run_validity(

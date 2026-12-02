@@ -11,6 +11,8 @@ import statistics
 from itertools import pairwise
 from typing import Any
 
+import server_metrics
+
 # Prefix-cache hit rate this far under the rate the prompts allow points at eviction or routing,
 # not at the prompts. SemiAnalysis InferenceX warns at the same gap.
 KV_HIT_GAP = 0.25
@@ -67,13 +69,10 @@ def point_validity(
 
     if "random_prefix_len" in point:
         expected = point["random_prefix_len"] / (point["random_prefix_len"] + point["input_len"])
-        counters = [((record or {}).get(prompt_role) or {}).get("counters") or {} for record in metrics]
-        queries = sum(counter.get("prefix_cache_queries", 0.0) for counter in counters)
-        if queries:
-            measured = sum(counter.get("prefix_cache_hits", 0.0) for counter in counters) / queries
-            if expected - measured > KV_HIT_GAP:
-                flags.append(flag("kv_hit_gap", "warn", round(measured, 3), round(expected - KV_HIT_GAP, 3),
-                                  f"prefix cache hit rate; the shared prefix allows about {expected:.2f}"))
+        measured = server_metrics.hit_rate([((record or {}).get(prompt_role) or {}).get("counters") or {} for record in metrics])
+        if measured is not None and expected - measured > KV_HIT_GAP:
+            flags.append(flag("kv_hit_gap", "warn", round(measured, 3), round(expected - KV_HIT_GAP, 3),
+                              f"prefix cache hit rate; the shared prefix allows about {expected:.2f}"))
 
     status = max((item["level"] for item in flags), key=LEVELS.index, default="ok")
     return {"status": status, "flags": flags}

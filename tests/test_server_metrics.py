@@ -136,5 +136,13 @@ class ServerSummaryTests(unittest.TestCase):
         self.assertEqual(summary["server_mean_queue_ms"], 5)
         self.assertIsNone(summary["server_mean_decode_ms"])
 
+    def test_the_prefix_cache_hit_rate_is_hits_over_queries_of_all_passes_on_the_prompt_role(self) -> None:
+        from benchmark import server_summary
+
+        counters = lambda queries, hits: {"counters": {"prefix_cache_queries": queries, "prefix_cache_hits": hits}}
+        records = [{"prefill": counters(1000, 600), "decode": counters(50, 0)}, {"prefill": counters(3000, 1400)}]
+        self.assertEqual(server_summary(records, "prefill", "decode")["server_prefix_cache_hit_rate"], 0.5)
+        self.assertIsNone(server_summary([{"server": counters(0, 0)}], "server", "server")["server_prefix_cache_hit_rate"])
+
 if __name__ == "__main__":
     unittest.main()

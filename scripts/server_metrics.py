@@ -193,6 +193,12 @@ def difference(before: dict[str, Any] | None, after: dict[str, Any] | None) -> d
     return result
 
 
+# Prefix cache hits / queries (tokens) over the counters of several passes; None without queries.
+def hit_rate(counters: list[dict[str, float]]) -> float | None:
+    queries = sum(counter.get("prefix_cache_queries", 0.0) for counter in counters)
+    return sum(counter.get("prefix_cache_hits", 0.0) for counter in counters) / queries if queries else None
+
+
 def scrape_all(urls: dict[str, str]) -> dict[str, Any]:
     return {role: scrape(url) for role, url in urls.items()}
 
