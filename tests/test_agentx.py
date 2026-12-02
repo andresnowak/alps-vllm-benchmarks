@@ -25,9 +25,9 @@ class AgentXSuiteTests(unittest.TestCase):
             self.assertEqual(point["driver"], agentx.DRIVER)
             self.assertTrue(point["dataset"].endswith("_256k"))
             self.assertNotIn("input_len", point)
-            self.assertLess(point["warmup_duration"], point["duration"])
+            self.assertLessEqual(point["warmup_duration"], point["duration"])
             self.assertGreaterEqual(point["warmup_duration"], agentx.MIN_DURATION)
-            self.assertEqual(point["passes"], 2)
+            self.assertEqual(point["passes"], 1)
 
     def test_rejects_a_row_without_duration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -103,6 +103,16 @@ class AgentXRunTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "no request_throughput.avg"):
                 agentx.load_result(output_dir, {"name": "agentx-c4"})
+
+    def test_the_pass_record_keeps_the_speed_each_session_sees(self) -> None:
+        export = {"output_token_throughput_per_user": stats(avg=40.0, p50=42.0, p90=30.0, p99=12.0),
+                  "submission_valid": True}
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary)
+            (output_dir / agentx.RESULT_FILE).write_text(json.dumps(export))
+            record = agentx.per_user(output_dir)
+        self.assertEqual(record, {"output_tok_s_per_user": {"avg": 40.0, "p50": 42.0, "p90": 30.0, "p99": 12.0},
+                                  "submission_valid": True})
 
 
 if __name__ == "__main__":

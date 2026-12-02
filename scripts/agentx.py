@@ -130,6 +130,19 @@ def _metric(data: dict[str, Any], tag: str, stat: str) -> float:
     return float(entry[stat])
 
 
+# What the summary measures leave out, for the pass's record in the manifest: output tokens per
+# second each session sees (AIPerf's interactivity) and, where AgentX stamps it, whether the run
+# counts as a valid submission.
+def per_user(output_dir: Path) -> dict[str, Any]:
+    data = json.loads((output_dir / RESULT_FILE).read_text())
+    entry = data.get("output_token_throughput_per_user") or {}
+    record: dict[str, Any] = {"output_tok_s_per_user": {stat: entry.get(stat) for stat in ("avg", "p50", "p90", "p99")}}
+    valid = data.get("submission_valid", (data.get("metadata") or {}).get("_validator_submission_valid"))
+    if valid is not None:
+        record["submission_valid"] = valid
+    return record
+
+
 # AIPerf's per-run export as the summary measures vllm bench serve reports (benchmark.
 # BENCHER_MEASURES); the export itself is kept in the run record for everything else.
 def load_result(output_dir: Path, point: dict[str, Any]) -> tuple[dict[str, Any], int]:

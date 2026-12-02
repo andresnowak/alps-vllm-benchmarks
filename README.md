@@ -494,13 +494,14 @@ on; `production` (512K context, prefix caching) does both:
   --benchmark-suite benchmarks/agentx.tsv --time 06:00:00
 ```
 
-Each point runs a 15-minute warmup and two 30-minute measured passes (`passes` 2 in the suite:
-over three passes on GLM-5.3, throughput varied by at most 0.4% and TTFT by 2-9%), so the three
-points take about three and three-quarter hours, plus a few minutes for the first download
-(569 MB) and corpus rebuild. The
-summary maps AIPerf's TTFT, inter-token latency and throughput onto the usual columns; the
-manifest keeps each pass's full `profile_export_aiperf.json`, with output tokens per second per
-session (interactivity) and AgentX's `submission_valid` flag.
+Each point runs a 15-minute warmup and one 15-minute measured pass, the shortest replays the
+harness accepts (`passes` 1 in the suite: over three passes on GLM-5.3, throughput varied by at
+most 0.4% and TTFT by 2-9%), so the three points take about an hour and a half, plus a few minutes
+for the first download (569 MB) and corpus rebuild. The summary maps AIPerf's TTFT, inter-token
+latency and throughput onto the usual columns. Each pass's record in the manifest adds the output
+tokens per second each session sees (`output_tok_s_per_user`: avg, p50, p90, p99; AIPerf's
+interactivity) and AgentX's `submission_valid` flag where it sets one; `raw/` keeps the full
+`profile_export_aiperf.json`.
 
 Every point uses deterministic greedy sampling (`temperature=0`) with random prompt generation seeded
 to zero. Each measured repetition contains at least 128 requests (10 × concurrency above 12), so every

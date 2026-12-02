@@ -961,7 +961,7 @@ def run_point(args: argparse.Namespace, point: dict[str, Any], raw_file: Path, l
         log_status(f"{label}: starting; dataset={point['dataset']} concurrency={point['concurrency']} duration={duration}s")
         out = raw_file.with_suffix("")
         result, tokens, command = run_agentx(args, point, out, duration=duration, label=label)
-        return result, tokens, command, {}, out / agentx.RESULT_FILE
+        return result, tokens, command, agentx.per_user(out), out / agentx.RESULT_FILE
     log_status(f"{label}: starting; in={point['input_len']} effective_in={effective} out={point['output_len']} "
                f"prompts={point['prompts']} concurrency={point['concurrency']}")
     if point.get("driver") == multi_turn.DRIVER:
