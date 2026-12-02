@@ -20,7 +20,9 @@ PATH = Path(os.getenv("HARNESS_CONFIG") or ROOT / "harness" / "config.json")
 # key: (default, what it does)
 DEFAULTS: dict[str, tuple[Any, str]] = {
     "target_suites": ({"general": ["benchmarks/pareto-decode-c1024.tsv", "benchmarks/poisson-decode.tsv"],
-                       "agentic": ["benchmarks/agentx.tsv"]},
+                       "chat": ["benchmarks/chat.tsv"],
+                       "agentic": ["benchmarks/agentx.tsv", "benchmarks/agentic.tsv"],
+                       "rl": ["benchmarks/rl-coding.tsv", "benchmarks/rl-reasoning.tsv"]},
                       "suites whose request shapes judge each target; other shapes are diagnostics"),
     "ttft_target_ms": (1000.0, "a point counts on the frontier only with mean TTFT below this"),
     "tpot_target_ms": (50.0, "... and mean TPOT and P99 ITL below this"),

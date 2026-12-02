@@ -1,0 +1,5 @@
+name	scenario	driver	dataset	prompts	warmup_prompts	passes
+rl-reasoning-g8	rl-reasoning	rollout	rl-reasoning-16k	128	16	1
+rl-reasoning-g16	rl-reasoning	rollout	rl-reasoning-16k	256	16	1
+rl-reasoning-g32	rl-reasoning	rollout	rl-reasoning-16k	512	16	1
+rl-reasoning-g64	rl-reasoning	rollout	rl-reasoning-16k	1024	16	1

@@ -1,0 +1,33 @@
+{
+  "description": "Multi-turn coding-agent sessions as Swiss AI's agentic RL and NeMo-RL SWE environments run them (swiss-ai/rl-infra Harbor, NeMo Gym swe_agents; measured on nvidia/Nemotron-RL-Super-Training-Blends swe1): a 5K system prompt with tool schemas shared by every session, a 250-1.5K issue, then 10-35 turns, each a generated tool call (p50 300, p90 800, cap 6144) and a tool output fed back (p50 250, p90 ~1.1K, p99 ~5.6K, cap 8192). Sessions peak near 26K tokens on average and stay under about 55K.",
+  "prompt_input": {
+    "num_turns": {
+      "distribution": "uniform",
+      "min": 20,
+      "max": 70
+    },
+    "common_prefix_num_tokens": {
+      "distribution": "constant",
+      "value": 5000
+    },
+    "prefix_num_tokens": {
+      "distribution": "uniform",
+      "min": 250,
+      "max": 1500
+    },
+    "num_tokens": {
+      "distribution": "lognormal",
+      "mean": 5.5215,
+      "sigma": 1.2,
+      "max": 8192
+    }
+  },
+  "prompt_output": {
+    "num_tokens": {
+      "distribution": "lognormal",
+      "mean": 5.7038,
+      "sigma": 0.77,
+      "max": 6144
+    }
+  }
+}

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -121,10 +122,44 @@ class MultiTurnRunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             result_file = Path(temporary) / "result.json"
             result_file.write_text(json.dumps(stats))
-            with self.assertRaisesRegex(RuntimeError, "1 of 4 requests .* 256 output tokens .first: 140"):
+            with self.assertRaisesRegex(RuntimeError, "1 of 4 requests .* .first: 140 of 256"):
                 multi_turn.load_result(
                     result_file, {"name": "chat", "prompts": 4, "output_len": 256}
                 )
+
+    def test_each_request_is_checked_against_its_own_draw(self) -> None:
+        stats = [{"ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 10.0, "start_time_ms": float(index),
+                  "input_num_tokens": 100, "output_num_tokens": 1000 + index, "requested_output_tokens": 1000 + index,
+                  "approx_cached_percent": 0.0} for index in range(4)]
+        with tempfile.TemporaryDirectory() as temporary:
+            result_file = Path(temporary) / "result.json"
+            result_file.write_text(json.dumps(stats))
+            result, _ = multi_turn.load_result(result_file, {"name": "chat", "prompts": 4, "output_len": 2500})
+        self.assertEqual(result["completed"], 4)
+
+
+class ChatAndAgenticSuiteTests(unittest.TestCase):
+    def test_chat_replays_conversations_and_agentic_draws_its_lengths(self) -> None:
+        chat, agentic = load_suite(ROOT / "benchmarks" / "chat.tsv"), load_suite(ROOT / "benchmarks" / "agentic.tsv")
+        self.assertTrue(all(p["source"] == "conversations" and p["think_s"] > 0 for p in chat))
+        self.assertTrue(all(p["lengths"] == "agentic-coding" for p in agentic))
+        config = multi_turn.conversations_config(agentic[0], Path("book.txt"))
+        self.assertEqual(config["prompt_output"]["num_tokens"]["max"], 6144)
+        command = multi_turn.command(chat[0], python="py", model="m", served_model_name="s", base_url="u",
+                                     config_file=Path("c"), result_file=Path("r"), seed=1, request_timeout=60)
+        self.assertIn("--keep-dataset-answers", command)
+        self.assertEqual(command[command.index("--request-rate") + 1], str(1 / chat[0]["think_s"]))
+
+    def test_a_replay_takes_new_conversations_each_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(multi_turn, "_used", {}):
+            path = Path(temporary) / "c.json"
+            path.write_text(json.dumps([{"id": str(i), "messages": []} for i in range(5)]))
+            first, start = multi_turn.take_conversations(path, {"conversations": 2})
+            second, again = multi_turn.take_conversations(path, {"conversations": 2})
+            self.assertEqual(([c["id"] for c in first + second], start, again), (["0", "1", "2", "3"], 0, 2))
+            with self.assertRaisesRegex(ValueError, "unused conversations"):
+                multi_turn.take_conversations(path, {"conversations": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

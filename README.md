@@ -559,6 +559,65 @@ raw/<point>/repetition-<n>.json  Original vLLM result for each measured repetiti
 warmup/<point>.json              Unmeasured full-suite warmup result for each point
 ```
 
+### Reasoning chat (WildChat) and agentic coding sessions
+
+The chat, agentic and RL suites follow the workload profiles of [Benchmarking Workload Profiles for LLM Serving](https://datatracker.ietf.org/doc/html/draft-mondal-llm-serving-workload-profiles-00) (IETF draft-mondal-llm-serving-workload-profiles-00, April 2026, individual and informational, expired October 2026): CHAT with REAS outputs (chat), AGNT (agentic), batch mode with REAS (RL). We differ from it in three places: the TTFT target is 2 s, not its informative 500 ms; chat replays WildChat's own conversation depths (4.3 exchanges on average) instead of fixed depths 1, 5, 10 and 20; and the draft has no RL rollout profile, so the RL suites follow swiss-ai/rl-infra and NeMo-RL.
+
+Both run through the multi-turn driver and need a chat template; for a base model (the Apertus2
+checkpoints) add the `chat-template-plain` layer, and `prefix-caching`, as real chat reuses its
+history:
+
+- `benchmarks/chat.tsv` replays real conversations from WildChat-1M (`source=conversations`;
+  4,000 non-toxic conversations with at least two exchanges: 4.3 on average, p90 8) as a
+  reasoning model serves them: every answer generates its own length (lognormal, median 2,500,
+  cap 8,192: thinking plus answer), while the history keeps WildChat's answer, the visible answer a
+  chat client sends back. A shared 2,000-token system prompt opens every conversation. Clients
+  wait 20 s on average (Poisson) before each request. Built by
+  `scripts/make-chat.py --tokenizer <checkpoint> --out-dir datasets`.
+- `benchmarks/agentic.tsv` generates coding-agent sessions with the length distributions of
+  `benchmarks/conversations/agentic-coding.json` (`lengths` column), measured on Swiss AI's and
+  NeMo-RL's agentic coding RL: a shared 5K system prompt with tools, a 250-1.5K issue, then 10-35
+  turns of a generated tool call (p50 300, cap 6,144) and a tool output (p50 250, p99 about 5.6K,
+  cap 8,192), 3 s of tool time between turns. Sessions stay under about 55K tokens, so add
+  `context-64k`. The SemiAnalysis traces of `agentx.tsv` peak at 222K tokens (median); 8 of their
+  393 sessions fit in 64K.
+
+```bash
+B=min-nodes-1+seqs-256+moe-triton+steps-16384+prefix-caching+chat-template-plain
+./scripts/submit-serve.py --model-profile chonk-fp8 --scenario $B --nodes 1 --benchmark-suite benchmarks/chat.tsv
+./scripts/submit-serve.py --model-profile chonk-fp8 --scenario $B+context-64k --nodes 1 --benchmark-suite benchmarks/agentic.tsv
+```
+
+### RL rollouts: one training step's generation
+
+`benchmarks/rl-coding.tsv` and `benchmarks/rl-reasoning.tsv` replay the generation of a GRPO-style
+training step, as swiss-ai/rl-infra and NeMo-RL run it: every prompt 16 times (the group) as
+separate requests, each sampled (temperature 1) to its own length up to a cap, the whole step
+sent at once. The step ends when its slowest rollout ends, so the long tail matters as much as
+throughput; in asynchronous RL, the time one rollout takes also sets how stale its samples are.
+
+Their points set `driver=rollout` (`scripts/rollout.py`) and name a rollout file, the requests in
+the step (`prompts`, whole groups) and the warmup requests. vllm bench serve sends them with each
+request's own output length (`--output-len -1`, `ignore_eos`) in file order, and its `duration`
+is the step time. Every invocation takes the next unused rows of the file, so no two share a
+prompt. The frontier judges a rollout point by the speed of its slowest rollouts (1000 / P99
+TPOT) against output per GPU over the whole step; it has no latency target.
+
+`scripts/make-rollouts.py` builds the rollout files (in `datasets/`, for the profile's tokenizer):
+
+| File | Prompts | Output (lognormal, capped at 16,384) |
+|---|---|---|
+| `rl-coding-16k` | competitive programming, rl-infra's main coding task (p50 549 tokens, max 2.1K) | median 8,192, mean 9.0K, 12% at the cap |
+| `rl-reasoning-16k` | DAPO-Math-17k (p50 129 tokens) | median 5,500, mean 7.0K, 11% at the cap |
+
+```bash
+T=<checkpoint>  # its tokenizer counts the prompt tokens
+scripts/make-rollouts.py --source coding --tokenizer $T --median 8192 --sigma 0.6 --cap 16384 \
+    --name rl-coding-16k --out-dir datasets
+scripts/make-rollouts.py --source math --tokenizer $T --median 5500 --sigma 0.9 --cap 16384 \
+    --name rl-reasoning-16k --out-dir datasets
+```
+
 ### Profiles: where the step time goes
 
 Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA activity only); armed

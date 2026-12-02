@@ -15,6 +15,12 @@ Local changes, marked `alps-vllm-benchmarks`:
   output count is the server's `usage.completion_tokens` (requested with
   `stream_options.include_usage`). Only the answer goes into the next turn's history, as a chat
   client sends it back.
+- An assistant message of an input file may carry `output_tokens`: the request generates that
+  many tokens, whatever the length of the answer text (a reasoning model thinks far longer than
+  the answer it shows). Requests send only `role` and `content`, and each request's stats record
+  `requested_output_tokens`.
+- `--keep-dataset-answers` keeps the input file's answers in the history instead of the server's
+  output, as a chat client sends back a reasoning model's visible answer, not its thinking.
 - When a stream carries an `error` chunk, or ends with no token, the client logs the error or
   the first and last 500 bytes it received, and how long it took. Upstream drops both without a trace.
 

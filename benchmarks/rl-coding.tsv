@@ -1,0 +1,5 @@
+name	scenario	driver	dataset	prompts	warmup_prompts	passes
+rl-coding-g8	rl-coding	rollout	rl-coding-16k	128	16	1
+rl-coding-g16	rl-coding	rollout	rl-coding-16k	256	16	1
+rl-coding-g32	rl-coding	rollout	rl-coding-16k	512	16	1
+rl-coding-g64	rl-coding	rollout	rl-coding-16k	1024	16	1

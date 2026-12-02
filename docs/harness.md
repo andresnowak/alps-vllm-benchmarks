@@ -38,7 +38,7 @@ flowchart TB
     class Y,X you
 ```
 
-1. You name the target: general serving or agentic. It picks the judging suites, and their request shapes are the frontiers the run is judged on.
+1. You name the target: general serving, chat, agentic or RL rollouts (rl). It picks the judging suites, and their request shapes are the frontiers the run is judged on.
 2. The job serves the scenario, runs the suite and writes the run record.
 3. The driver collects the run and places it on its frontier.
 4. The agent reads the run, writes its notes and proposes at most `max_proposals` next runs.
@@ -73,7 +73,7 @@ analysis can run again with `harness analyze`.
 
 | Command | What it does |
 |---|---|
-| `harness.py propose --model-profile P --scenario S --suite F --target general\|agentic --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` are optional) |
+| `harness.py propose --model-profile P --scenario S --suite F --target general\|chat\|agentic\|rl --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` are optional) |
 | `harness.py loop [--set KEY=VALUE ...]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. Run it with `nohup` |
 | `harness.py config [KEY VALUE]` | List the settings, or change one |
 | `harness.py tick` | Collect, check, and print what it would submit |
@@ -143,13 +143,16 @@ What the agent gets:
 
 ## Judging a run
 
+The targets and what each optimizes follow the profiles of [Benchmarking Workload Profiles for LLM Serving](https://datatracker.ietf.org/doc/html/draft-mondal-llm-serving-workload-profiles-00) (IETF draft-mondal-llm-serving-workload-profiles-00, April 2026, individual and informational, expired October 2026): chat is its CHAT profile with REAS (reasoning) outputs, agentic its AGNT, rl its batch mode with REAS. The per-target metrics are in `harness/instructions.md`.
+
 - One frontier per model and request shape (client, dataset, lengths, arrival mode), across suite files.
 - Axes: output tok/s per GPU against tok/s per user (1000 / mean TPOT).
 - A point counts within the targets only (settings `ttft_target_ms`, `tpot_target_ms`): by default TTFT < 1 s, mean TPOT < 50 ms, P99 ITL < 50 ms.
 - The target judges only the shapes of its suites (setting `target_suites`; by default general:
-  `pareto-decode-c1024`, `poisson-decode`; agentic: `agentx`). A run with none of these shapes is a
+  `pareto-decode-c1024`, `poisson-decode`; chat: `chat`; agentic: `agentx`, `agentic`; rl: `rl-coding`, `rl-reasoning`). A run with none of these shapes is a
   **diagnostic**: it gets no verdict.
 - A run **moved the frontier** when a judged point gains more than 5% at the same or a higher per-user speed. A point faster than all others counts only when it is more than 5% faster.
+- **RL target** (`rl-coding`, `rl-reasoning`, `driver=rollout`): no latency target; the speed axis is that of the slowest rollouts (1000 / P99 TPOT), which sets the step's tail and the samples' staleness, and output per GPU counts the whole step.
 - **Score:** the mean output tok/s per GPU over 20-100 tok/s per user, before and after the run. **Bands** of 20 tok/s per user show where the curve is; a band with no measured point is where it is weakest known.
 
 ## Data a run leaves

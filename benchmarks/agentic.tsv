@@ -1,0 +1,5 @@
+name	scenario	driver	dataset	lengths	input_len	output_len	prompts	warmup_prompts	concurrency	turns	prefix_len	common_prefix_len	conversations	active	think_s	passes
+agentic-c8	agentic	multi-turn	monte-cristo-hf	agentic-coding	250	300	128	8	8	44	875	5000	16	8	3	1
+agentic-c32	agentic	multi-turn	monte-cristo-hf	agentic-coding	250	300	256	32	32	44	875	5000	32	32	3	1
+agentic-c64	agentic	multi-turn	monte-cristo-hf	agentic-coding	250	300	512	64	64	44	875	5000	64	64	3	1
+agentic-c128	agentic	multi-turn	monte-cristo-hf	agentic-coding	250	300	1024	128	128	44	875	5000	128	128	3	1

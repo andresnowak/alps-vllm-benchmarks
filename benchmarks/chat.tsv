@@ -1,0 +1,5 @@
+name	scenario	driver	dataset	source	input_len	output_len	prompts	warmup_prompts	concurrency	conversations	active	think_s	passes
+chat-c16	chat	multi-turn	chat-wildchat	conversations	128	2500	128	16	16	64	32	20	1
+chat-c64	chat	multi-turn	chat-wildchat	conversations	128	2500	128	64	64	128	128	20	1
+chat-c128	chat	multi-turn	chat-wildchat	conversations	128	2500	256	128	128	256	256	20	1
+chat-c256	chat	multi-turn	chat-wildchat	conversations	128	2500	512	256	256	512	512	20	1

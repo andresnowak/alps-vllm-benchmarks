@@ -1,0 +1,7 @@
+{
+  "id": "context-64k",
+  "description": "Context up to 64K tokens (65536), the Apertus2 Chonk maximum (max_position_embeddings), so the agentic coding sessions (benchmarks/agentic.tsv, up to about 55K tokens) fit. Use it with +prefix-caching.",
+  "server": {
+    "max-model-len": 65536
+  }
+}

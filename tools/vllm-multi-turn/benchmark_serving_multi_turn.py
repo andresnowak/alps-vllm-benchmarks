@@ -59,6 +59,8 @@ class ClientArgs(NamedTuple):
     conversation_sampling: ConversationSampling
     request_rate: float
     max_retries: int
+    # alps-vllm-benchmarks: keep the input file's answers in the history (see send_turn).
+    keep_dataset_answers: bool = False
 
 
 class RequestArgs(NamedTuple):
@@ -132,6 +134,8 @@ class RequestStats(NamedTuple):
     approx_cached_percent: float
     conversation_id: str
     client_id: int
+    # alps-vllm-benchmarks: the output tokens the request asked for (None: no limit).
+    requested_output_tokens: int | None = None
 
     def __str__(self) -> str:
         return (
@@ -254,7 +258,8 @@ async def send_request(
 ) -> ServerResponse:
     payload = {
         "model": model,
-        "messages": messages,
+        # alps-vllm-benchmarks: only role and content; an answer's output_tokens is for the client.
+        "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
     }
 
     if conversation_id is not None:
@@ -450,6 +455,7 @@ async def send_turn(
     req_args: RequestArgs,
     verbose: bool,
     verify_output: bool,
+    keep_dataset_answers: bool = False,
 ) -> RequestStats | None:
     assert messages_to_use > 0
     assert messages_to_use <= len(conversation_messages)
@@ -493,6 +499,11 @@ async def send_turn(
 
         if max_tokens == NUM_TOKENS_FROM_DATASET:
             max_tokens = max(1, answer_num_tokens)
+
+        # alps-vllm-benchmarks: an answer may set how many tokens to generate, whatever the length of its
+        # text: a reasoning model thinks far longer than the answer it shows.
+        if "output_tokens" in conversation_messages[messages_to_use]:
+            max_tokens = int(conversation_messages[messages_to_use]["output_tokens"])
 
     # Send the current conversation to LLM and get a response
     response: ServerResponse = await send_request(
@@ -572,6 +583,7 @@ async def send_turn(
         approx_cached_percent=approx_cached_percent,
         conversation_id=conv_id,
         client_id=client_id,
+        requested_output_tokens=max_tokens,
     )
 
     if verbose:
@@ -600,8 +612,10 @@ async def send_turn(
             if orig_content != output_content:
                 raise ValueError(debug_info)
 
-        # Update the answer
-        conversation_messages[answer_index]["content"] = output_content
+        # Update the answer. alps-vllm-benchmarks: with keep_dataset_answers the history keeps the file's
+        # answer, as a chat client sends back a reasoning model's visible answer, not its thinking.
+        if not keep_dataset_answers:
+            conversation_messages[answer_index]["content"] = output_content
     else:
         # A user prompt that has no answer, add the answer as a new message
         new_answer = {"role": "assistant", "content": output_content}
@@ -784,6 +798,7 @@ async def client_main(
                         req_args,
                         args.print_content,
                         args.verify_output,
+                        args.keep_dataset_answers,
                     )
                     if result is not None:
                         result_queue.put(result)
@@ -941,6 +956,7 @@ def get_client_config(
         conversation_sampling=args.conversation_sampling,
         request_rate=args.request_rate,
         max_retries=args.max_retries,
+        keep_dataset_answers=args.keep_dataset_answers,
     )
 
     if args.limit_min_tokens > 0 or args.limit_max_tokens > 0:
@@ -1527,6 +1543,14 @@ async def main() -> None:
         default=False,
         action="store_true",
         help="Verify the LLM output (compare to the answers in the input JSON file)",
+    )
+    # alps-vllm-benchmarks
+    parser.add_argument(
+        "--keep-dataset-answers",
+        default=False,
+        action="store_true",
+        help="Keep the input file's answers in the conversation history instead of the "
+        "LLM's output (a reasoning model's history holds its visible answers, not its thinking)",
     )
     parser.add_argument(
         "--request-timeout-sec",

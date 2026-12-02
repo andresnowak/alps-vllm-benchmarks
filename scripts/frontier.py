@@ -6,7 +6,7 @@ the numbers are settings (loop_config.py). P99 ITL comes from the raw vllm bench
 TPOT, a per-request average that hides ITL spikes, stands in only where a client reports no ITL
 (run 5504917 conc-c16: P99 TPOT 26 ms, P99 ITL 102 ms).
 
-usage: frontier.py RUN_ID [--target general|agentic]   (prints the run's position as JSON)
+usage: frontier.py RUN_ID [--target general|chat|agentic|rl]   (prints the run's position as JSON)
 """
 
 from __future__ import annotations
@@ -58,6 +58,9 @@ def p99_itl(manifest: dict[str, Any], point: dict[str, Any]) -> float | None:
 
 
 # The run's points within the targets: per-user speed, output per GPU, and where they came from.
+# An RL rollout point (driver rollout) has no latency target: its speed is that of its slowest
+# rollouts (1000 / P99 TPOT), which sets how long the step's tail runs and how stale the samples
+# get, and its output per GPU is over the whole step, tail included.
 def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     gpus = manifest["topology"]["nodes"] * manifest["topology"]["gpus_per_node"]
     config = settings()
@@ -67,12 +70,16 @@ def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         # Prefill-only points (one output token) have no per-user speed.
         if not mean or (point.get("validity") or {}).get("status") == "invalid" or not mean.get("mean_tpot_ms"):
             continue
-        itl = p99_itl(manifest, point)
-        tail = itl if itl is not None else mean["p99_tpot_ms"]
-        if mean["mean_ttft_ms"] >= config["ttft_target_ms"] or max(mean["mean_tpot_ms"], tail) >= config["tpot_target_ms"]:
-            continue
+        if point.get("driver") == "rollout":
+            user = 1000.0 / mean["p99_tpot_ms"]
+        else:
+            itl = p99_itl(manifest, point)
+            tail = itl if itl is not None else mean["p99_tpot_ms"]
+            if mean["mean_ttft_ms"] >= config["ttft_target_ms"] or max(mean["mean_tpot_ms"], tail) >= config["tpot_target_ms"]:
+                continue
+            user = 1000.0 / mean["mean_tpot_ms"]
         found.append({"run_id": manifest["run_id"], "point": point["name"], "gpus": gpus, "shape": shape(point),
-                      "user": 1000.0 / mean["mean_tpot_ms"], "per_gpu": mean["output_throughput"] / gpus})
+                      "user": user, "per_gpu": mean["output_throughput"] / gpus})
     return found
 
 

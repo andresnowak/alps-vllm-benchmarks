@@ -41,6 +41,7 @@ import multi_turn
 import profiling
 import routing
 import routing_analysis
+import rollout
 import server_metrics
 from failures import classify
 from validity import point_validity, run_validity
@@ -156,6 +157,10 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 routing.parse_row(row, point, line)
                 points.append(point)
                 continue
+            if driver == rollout.DRIVER:
+                rollout.parse_row(row, point, line)
+                points.append(point)
+                continue
             if driver == multi_turn.DRIVER:
                 multi_turn.parse_row(row, point, line)
             elif driver:
@@ -245,7 +250,7 @@ def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[st
         for point in points
         # Routing points send raw /v1/completions requests, whatever the prompt file.
         if point.get("driver") != routing.DRIVER
-        and (point.get("driver")
+        and ((point.get("driver") and point.get("driver") != rollout.DRIVER)
              or (point.get("dataset", RANDOM_DATASET) != RANDOM_DATASET and not raw_text(point["dataset"])))
     ]
 
@@ -258,11 +263,21 @@ def resolve_datasets(points: list[dict[str, Any]], dataset_dir: Path) -> dict[st
             # AgentX downloads its public dataset itself; the name pins the version.
             records[point["name"]] = {"public_dataset": point["dataset"]}
             continue
-        if point.get("driver") == multi_turn.DRIVER:
-            path = multi_turn.text_file(dataset_dir, point)
+        if point.get("driver") == rollout.DRIVER:
+            path = rollout.rollout_file(dataset_dir, point)
             if not path.is_file():
                 raise ValueError(f"{point['name']}: {path} is missing")
-            records[point["name"]] = {"file": path.name, "sha256": file_sha256(path)}
+            build = rollout.build_info(dataset_dir, point)
+            rollout.check(point, build)
+            records[point["name"]] = {"file": path.name, "sha256": file_sha256(path), "build": build}
+            continue
+        if point.get("driver") == multi_turn.DRIVER:
+            path = multi_turn.data_file(dataset_dir, point)
+            if not path.is_file():
+                raise ValueError(f"{point['name']}: {path} is missing")
+            build = path.with_suffix(".build.json")
+            records[point["name"]] = {"file": path.name, "sha256": file_sha256(path),
+                                      **({"build": json.loads(build.read_text())} if point.get("source") and build.is_file() else {})}
             continue
         if point["dataset"] == RANDOM_DATASET:
             continue
@@ -428,8 +443,14 @@ def build_benchmark_command(
     *,
     label: str,
     warmups: int,
+    requests_file: Path | None = None,
 ) -> list[str]:
-    if point["dataset"] == RANDOM_DATASET:
+    if requests_file is not None:
+        # Rollouts: each request's own output length (--output-len -1), in file order, so the
+        # groups arrive together, sampled as training samples.
+        dataset_args = ["--dataset-name", "custom", "--dataset-path", str(requests_file),
+                        "--skip-chat-template", "--disable-shuffle"]
+    elif point["dataset"] == RANDOM_DATASET:
         dataset_args = [
             "--dataset-name",
             RANDOM_DATASET,
@@ -470,10 +491,10 @@ def build_benchmark_command(
         args.model,
         "--ignore-eos",
         "--temperature",
-        str(BENCHMARK_TEMPERATURE),
+        str(rollout.TEMPERATURE if requests_file is not None else BENCHMARK_TEMPERATURE),
         *dataset_args,
         "--output-len",
-        str(point["output_len"]),
+        str(-1 if requests_file is not None else point["output_len"]),
         "--num-prompts",
         str(point["prompts"]),
         "--max-concurrency",
@@ -498,6 +519,23 @@ def build_benchmark_command(
     ]
 
 
+# Run one rollout invocation on the next unused rows of its file; return its metrics and what
+# reproduces it.
+def run_rollout(
+    args: argparse.Namespace, point: dict[str, Any], result_file: Path, *, label: str, overhead: int
+) -> tuple[dict[str, Any], int, list[str], dict[str, Any]]:
+    path = rollout.rollout_file(args.dataset_dir, point)
+    rows, start = rollout.take(path, point["prompts"])
+    with tempfile.TemporaryDirectory() as directory:
+        requests_file = Path(directory) / "requests.jsonl"
+        rollout.write_requests(rows, requests_file)
+        command = build_benchmark_command(args, point, result_file, label=label, warmups=0, requests_file=requests_file)
+        extra = run_bench_client(command, label, result_file, point["prompts"])
+    result, total_input_tokens = rollout.load_result(result_file, point, rows, overhead)
+    return result, total_input_tokens, command, {**extra, "rollout_rows": [start, start + len(rows)],
+                                                 "output_tokens_planned": sum(r["output_tokens"] for r in rows)}
+
+
 # Run one multi-turn invocation; return its metrics and what reproduces it.
 def run_multi_turn(
     args: argparse.Namespace,
@@ -509,12 +547,17 @@ def run_multi_turn(
 ) -> tuple[dict[str, Any], int, list[str], dict[str, Any]]:
     config_file = result_file.with_name(f"{result_file.stem}.conversations.json")
     with tempfile.TemporaryDirectory() as directory:
-        text, offset = multi_turn.rotated_text(
-            multi_turn.text_file(args.dataset_dir, point), seed, Path(directory)
-        )
-        config_file.write_text(
-            json.dumps(multi_turn.conversations_config(point, text), indent=2) + "\n"
-        )
+        if point.get("source"):
+            # Replay: the next unused conversations of the file, kept in a temporary file (the
+            # record keeps their indices); the generator's config otherwise.
+            conversations, first = multi_turn.take_conversations(multi_turn.data_file(args.dataset_dir, point), point)
+            config_file = Path(directory) / "conversations.json"
+            config_file.write_text(json.dumps(conversations, ensure_ascii=False))
+            record = {"seed": seed, "conversation_rows": [first, first + len(conversations)]}
+        else:
+            text, offset = multi_turn.rotated_text(multi_turn.data_file(args.dataset_dir, point), seed, Path(directory))
+            config_file.write_text(json.dumps(multi_turn.conversations_config(point, text), indent=2) + "\n")
+            record = {"seed": seed, "text_offset": offset, "conversations_config": config_file.name}
         command = multi_turn.command(
             point,
             python=sys.executable,
@@ -528,11 +571,6 @@ def run_multi_turn(
         )
         run_with_heartbeat(command, label)
     result, total_input_tokens = multi_turn.load_result(result_file, point)
-    record = {
-        "seed": seed,
-        "text_offset": offset,
-        "conversations_config": config_file.name,
-    }
     return result, total_input_tokens, command, record
 
 
@@ -962,6 +1000,11 @@ def run_point(args: argparse.Namespace, point: dict[str, Any], raw_file: Path, l
         out = raw_file.with_suffix("")
         result, tokens, command = run_agentx(args, point, out, duration=duration, label=label)
         return result, tokens, command, agentx.per_user(out), out / agentx.RESULT_FILE
+    if point.get("driver") == rollout.DRIVER:
+        log_status(f"{label}: starting; rollouts={point['prompts']} concurrency={point['concurrency']} dataset={point['dataset']}")
+        result, tokens, command, extra = run_rollout(args, point, raw_file, label=bench_label,
+                                                     overhead=args.prompt_overhead)
+        return result, tokens, command, extra, raw_file
     log_status(f"{label}: starting; in={point['input_len']} effective_in={effective} out={point['output_len']} "
                f"prompts={point['prompts']} concurrency={point['concurrency']}")
     if point.get("driver") == multi_turn.DRIVER:
@@ -1074,7 +1117,9 @@ def main() -> int:
         point["passes"] = measured_passes(point, args.repetitions)
     passes = max(point["passes"] for point in points)
     args.dataset_dir = args.dataset_dir.resolve()
-    if args.api == "completions":
+    scenario = json.loads(scenario_path.read_text())
+    # A base model has no chat template of its own; a scenario layer can set one (chat-template-plain).
+    if args.api == "completions" and not scenario["server"].get("chat-template"):
         chat_only = chat_only_points(points, args.dataset_dir)
         if chat_only:
             raise SystemExit(
@@ -1087,7 +1132,6 @@ def main() -> int:
     if any(point.get("driver") == agentx.DRIVER for point in points):
         args.agentx = prepare_agentx(args, points)
         clients[agentx.DRIVER] = {"python": agentx.PYTHON, "packages": list(agentx.PACKAGES)}
-    scenario = json.loads(scenario_path.read_text())
     scenario_id = str(scenario["id"])
     timestamp = datetime.now(timezone.utc)
     run_scenario = slug(scenario_id)
@@ -1146,6 +1190,8 @@ def main() -> int:
         "phase": "after-full-suite-warmup",
     }
     token_alignment = verify_token_alignment(args.base_url, args.served_model_name, args.api)
+    # Prompt tokens the server adds to each request; rollout points check their varied prompts with it.
+    args.prompt_overhead = token_alignment["chat_template_token_overhead"]
     # Queue and prefill times come from the engines that schedule the prompts: the server, or
     # the prefill role in PD (the proxy has no metrics).
     metric_urls = server_metrics.endpoints(args.base_url)

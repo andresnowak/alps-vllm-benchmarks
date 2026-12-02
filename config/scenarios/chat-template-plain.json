@@ -1,0 +1,8 @@
+{
+  "id": "chat-template-plain",
+  "description": "A plain chat template for a base model without one (the Apertus2 checkpoints), so chat requests (the multi-turn and agentic suites) reach it: each message as <|role|> and its text on the next line, then <|assistant|>. The text format is 'string', so a message's content stays text.",
+  "server": {
+    "chat-template": "{% for message in messages %}<|{{ message['role'] }}|>\n{{ message['content'] }}\n{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}",
+    "chat-template-content-format": "string"
+  }
+}
