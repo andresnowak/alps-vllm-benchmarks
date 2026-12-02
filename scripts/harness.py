@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --no-project --python 3.12 -- python
 """Driver of the optimization loop: proposals in, Slurm jobs out, results back, all in a ledger.
 
-The ledger (harness/ledger.jsonl, or $HARNESS_LEDGER) is an append-only list of events; an
+The ledger (harness/ledger.jsonl; $HARNESS_DIR/ledger.jsonl for another loop, or $HARNESS_LEDGER) is an append-only list of events; an
 experiment's state is its last event, so the driver runs as short stateless ticks. Commands,
 rules and settings: docs/harness.md.
 """
@@ -43,7 +43,9 @@ from script_utils import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-LEDGER = Path(os.getenv("HARNESS_LEDGER") or ROOT / "harness" / "ledger.jsonl")
+# One folder per loop ($HARNESS_DIR, default harness/): its ledger, settings and instructions, so
+# several loops can run side by side.
+LEDGER = Path(os.getenv("HARNESS_LEDGER") or Path(os.getenv("HARNESS_DIR") or ROOT / "harness") / "ledger.jsonl")
 RESULTS = ROOT / "results"
 LOGS = ROOT / "logs"
 PLATFORM = "cuda"

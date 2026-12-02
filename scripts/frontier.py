@@ -23,9 +23,9 @@ from script_utils import DEFAULT_MODEL_PROFILE, UNIFORM_ROUTING
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "results"
-# Point fields that set the load, not the request shape.
+# Point fields that set the load or record a measurement, not the request shape.
 LOAD_KEYS = {"name", "scenario", "concurrency", "request_rate", "prompts", "warmup_prompts", "passes",
-             "effective_input_len", "duration", "warmup_duration", "conversations", "active"}
+             "effective_input_len", "duration", "warmup_duration", "conversations", "active", "prefix_cache_hit_rate"}
 
 
 def manifests() -> list[dict[str, Any]]:
@@ -55,7 +55,9 @@ def p99_itl(manifest: dict[str, Any], point: dict[str, Any]) -> float | None:
     for repetition in point.get("repetitions") or []:
         path = RESULTS / manifest["run_id"] / repetition.get("raw_result", "")
         if path.is_file():
-            value = json.loads(path.read_text()).get("p99_itl_ms")
+            data = json.loads(path.read_text())
+            # Multi-turn raw files are per-request lists, without P99 ITL: P99 TPOT stands in.
+            value = data.get("p99_itl_ms") if isinstance(data, dict) else None
             if value is not None:
                 values.append(float(value))
     return sum(values) / len(values) if values else None
@@ -143,7 +145,7 @@ def judged_shapes(target: str | None, runs: list[dict[str, Any]], mine: dict[str
                   config: dict[str, Any]) -> set[str] | None:
     if target is None:
         return None
-    suites = config["target_suites"][target]
+    suites = config["target_suites"].get(target, [])  # a target this loop does not judge: diagnostic
     return {shape(point, m) for m in [*runs, mine] if m["suite"]["path"] in suites for point in m["points"]}
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -69,6 +70,11 @@ class FrontierTests(unittest.TestCase):
         longer = run("longer", {"c16": (20.0, 100.0)}, output_len=512)
         self.assertEqual(frontier.position("longer", [BASE, longer])["verdict"], "first run of this shape")
 
+    def test_a_measured_hit_rate_is_not_part_of_the_shape(self) -> None:
+        point = {"driver": "rollout", "dataset": "rl-coding-16k", "concurrency": 64}
+        self.assertEqual(frontier.shape({**point, "prefix_cache_hit_rate": 0.44}),
+                         frontier.shape({**point, "prefix_cache_hit_rate": 0.12}))
+
     def test_a_target_judges_only_the_shapes_of_its_suites(self) -> None:
         judging = loop_config.DEFAULTS["target_suites"][0]["general"][0]
         judge = run("judge", {"c16": (20.0, 1000.0)}, suite=judging, output_len=512)
@@ -77,6 +83,13 @@ class FrontierTests(unittest.TestCase):
         self.assertEqual(frontier.position("base", runs, "general")["verdict"], "diagnostic")
         self.assertEqual(frontier.position("same", runs, "general")["verdict"], "moved the frontier")
         self.assertEqual(frontier.position("same", runs)["shapes"]["serve/random/1024/512/closed"]["judged"], True)
+
+    def test_a_raw_file_without_p99_itl_falls_back_to_p99_tpot(self) -> None:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / "r" / "raw").mkdir(parents=True)
+        (directory / "r" / "raw" / "chat.json").write_text("[]")  # a multi-turn raw file: per-request stats
+        with unittest.mock.patch.object(frontier, "RESULTS", directory):
+            self.assertIsNone(frontier.p99_itl({"run_id": "r"}, {"repetitions": [{"raw_result": "raw/chat.json"}]}))
 
     def test_uniform_routing_runs_have_their_own_frontier(self) -> None:
         uniform = run("uniform", {"c16": (20.0, 9000.0)})

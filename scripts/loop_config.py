@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-PATH = Path(os.getenv("HARNESS_CONFIG") or ROOT / "harness" / "config.json")
+PATH = Path(os.getenv("HARNESS_CONFIG") or Path(os.getenv("HARNESS_DIR") or ROOT / "harness") / "config.json")
 
 # key: (default, what it does)
 DEFAULTS: dict[str, tuple[Any, str]] = {
