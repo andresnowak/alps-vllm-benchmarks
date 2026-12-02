@@ -55,7 +55,12 @@ The `-c64`, `-c128` and `-c1024` variants of the Pareto sweeps add higher concur
 
 ## Comparing setups
 - Compare per GPU, or at equal GPUs, within the serving targets (TTFT < 1 s, mean and P99 ITL < 50 ms). A bigger layout can win on total throughput only because it has more GPUs, while a smaller one could be copied behind a load balancer.
+- Always split TTFT into its two parts: the queue wait before the prefill starts (`server_mean_queue_ms`, `server_p99_queue_ms` in `summary.tsv`) and the prefill time once running (`server_mean_prefill_ms`). A TTFT that grows with load while the prefill time stays flat is queueing (no free sequence slot or step budget), not compute.
+- The step budget (`max-num-batched-tokens`) caps the tokens of one step. A prompt longer than the budget takes several steps, so it sets TTFT and prefill throughput. Without PD, prefill chunks share steps with the running decodes, so a larger budget makes decode steps longer (check ITL and TPOT P99); with PD, the prefill role can take a large budget without that cost.
 - Check that the harness is not the limit before you compare: one PD proxy process capped every PD setup near 13k output tok/s until the proxy ran several processes (`scripts/pd-proxy.py`).
+
+## Finding the bottleneck
+- The `diagnosis` skill (`.agents/skills/diagnosis/SKILL.md`): the bottleneck classes, the signals that separate them, the changes to try in order, a diagnosis order, speed-of-light floors and benchmark pitfalls, with sources.
 
 ## Agent notes
 - Write what you learn from a run to its notes folder, not to the scratchpad: `$NOTES_ROOT/<notes.path>`, or `notes/<notes.path>` in this repository when `NOTES_ROOT` is unset (`notes.path` in the run's `manifest.json` is the run id).
