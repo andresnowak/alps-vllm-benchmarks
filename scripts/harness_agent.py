@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import loop_config
 from loop_config import settings
 from script_utils import DEFAULT_MODEL_PROFILE, notes_folder, root_dir
 
@@ -29,6 +30,10 @@ AGENTS = {
 }
 # Read-only tools: Claude Code permission rules, Pi tool names.
 CLAUDE_TOOLS = ("Read", "Grep", "Glob", "Bash(ls:*)", "Bash(du:*)", "Bash(head:*)", "Bash(zcat:*)")
+# Every agent may read the other loops' folders (the prompt lists their ledgers) but follows only
+# its own loop's instructions, which come in the prompt: Claude Code is denied the instruction
+# files; Pi has no per-file rules, so for Pi it is a rule in the prompt.
+CLAUDE_DENIED = ("Read(./harness/**/instructions.md)", "Bash(head:*instructions.md*)")
 PI_TOOLS = "read,grep,find,ls"
 MAX_TURNS = 80
 TIMEOUT = 1800
@@ -96,6 +101,22 @@ def readable_dirs(manifest: dict[str, Any]) -> list[str]:
     return [d for d in dirs if d and Path(d).exists()]
 
 
+# The other loops' ledgers (loop folders under harness/, each with its ledger.jsonl): path, models,
+# targets and experiments, for the agent to read when another loop measured something it needs.
+def other_loops(current: Path) -> str:
+    found = []
+    for ledger in sorted((ROOT / "harness").glob("**/ledger.jsonl")):
+        if ledger.parent.resolve() == current.resolve():
+            continue
+        events = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()]
+        proposed = [e for e in events if e.get("event") == "proposed"]
+        models = sorted({e.get("model_profile", "?") for e in proposed})
+        targets = sorted({e.get("target", "general") for e in proposed})
+        found.append(f"{ledger.relative_to(ROOT)} ({', '.join(models)}; targets {', '.join(targets)}; "
+                     f"{len(proposed)} experiments)")
+    return "; ".join(found) or "none"
+
+
 def names(directory: Path, pattern: str) -> str:
     return ", ".join(sorted(path.stem for path in directory.glob(pattern)))
 
@@ -132,7 +153,7 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         profile_summary=profile_summary(manifest),
         lineage="\n".join(f"  - {line}" for line in lineage) or "  (no parent: this run starts the line)",
         max_loop_nodes=config["max_loop_nodes"], kernel_min_gap=config["kernel_min_gap"],
-        line_stop=config["line_stop"], max_proposals=config["max_proposals"], max_sweep=config["max_sweep"], instructions=instructions, ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
+        line_stop=config["line_stop"], max_proposals=config["max_proposals"], max_sweep=config["max_sweep"], instructions=instructions, other_loops=other_loops(loop_config.PATH.parent), ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
     )
 
 
@@ -141,7 +162,7 @@ def command(agent: str, text: str, effort: str, dirs: list[str] = ()) -> list[st
     if spec["cli"] == "claude":
         return ["claude", "-p", text, "--model", spec["model"], "--effort", effort, "--output-format", "json",
                 "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk", "--max-turns", str(MAX_TURNS),
-                *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS]
+                *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS, "--disallowedTools", *CLAUDE_DENIED]
     skills = [arg for name in SKILLS for arg in ("--skill", str(ROOT / ".agents/skills" / name))]
     return ["pi", "-p", "--model", spec["model"], "--thinking", effort, "--tools", PI_TOOLS, "--no-session",
             *skills, text]

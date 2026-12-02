@@ -101,6 +101,12 @@ point's value: that is where the frontier is weakest known.
   waits for the user's approval. Prefer the cheapest test of the hypothesis.
 - Already run or proposed in this loop (do not repeat them):
 {ledger}
+- Other loops, on other targets or models (read them when one may already have measured what you
+  need, such as a layout or a setting on the same model): {other_loops}. Each ledger line is one
+  event (`proposed` with scenario and hypothesis, `done` with `run_id` and frontier verdict,
+  `analyzed` with the agent's verdict); a run's notes are in notes/<run_id>/NOTES.md and its
+  record in results/<run_id>/. Do not read their instructions.md (you follow this loop's
+  instructions only), and do not propose into them.
 - Propose at most {max_proposals} experiments, or none and `stop: true` when the frontier no longer moves or
   the remaining room is within noise.
 
