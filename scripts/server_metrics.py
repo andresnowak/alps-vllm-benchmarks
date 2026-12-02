@@ -4,13 +4,17 @@ The client sees only the whole TTFT. The server also splits it: how long each re
 before it started running (queue time) and how long its prefill took. It also records how long
 each request spent decoding, which separates decode from queueing and prefill in throughput.
 scripts/benchmark.py reads these histograms from every engine's /metrics before and after an
-invocation and keeps the difference, so each point records what its own requests saw.
+invocation and keeps the difference, so each point records what its own requests saw. During
+the invocation a Sampler reads the gauges every second (running and waiting requests, waiting by
+reason, KV-cache use): they show whether the sequence cap or the KV cache binds.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import statistics
+import threading
 from typing import Any
 from urllib.request import urlopen
 
@@ -22,7 +26,17 @@ HISTOGRAMS = {
     # From the first output token to the last, on the engine that decodes the request.
     "decode": "vllm:request_decode_time_seconds",
 }
-COUNTERS = {"prefix_cache_queries": "vllm:prefix_cache_queries", "prefix_cache_hits": "vllm:prefix_cache_hits"}
+# Histograms counted in tokens, not seconds: tokens per engine step (the step budget binds when it
+# sits at max-num-batched-tokens).
+TOKEN_HISTOGRAMS = {"step_tokens": "vllm:iteration_tokens_total"}
+COUNTERS = {"prefix_cache_queries": "vllm:prefix_cache_queries", "prefix_cache_hits": "vllm:prefix_cache_hits",
+            "preemptions": "vllm:num_preemptions"}
+# Gauges, summed over a server's engines; KV-cache use is a fraction, so the busiest engine counts.
+GAUGES = {"running": "vllm:num_requests_running", "waiting": "vllm:num_requests_waiting"}
+KV_USAGE = "vllm:kv_cache_usage_perc"
+WAITING_BY_REASON = "vllm:num_requests_waiting_by_reason"
+_REASON = re.compile(r'reason="([^"]+)"')
+SAMPLE_SECONDS = 1.0
 _LINE = re.compile(r"^([a-zA-Z_:][\w:]*)(\{[^}]*\})? (\S+)$")
 _LE = re.compile(r'le="([^"]+)"')
 
@@ -48,9 +62,9 @@ def scrape(url: str) -> dict[str, Any] | None:
             text = response.read().decode()
     except (OSError, ValueError):
         return None
-    histograms = {key: {"sum": 0.0, "count": 0.0, "buckets": {}} for key in HISTOGRAMS}
+    histograms = {key: {"sum": 0.0, "count": 0.0, "buckets": {}} for key in HISTOGRAMS | TOKEN_HISTOGRAMS}
     counters = {key: 0.0 for key in COUNTERS}
-    names = {name: key for key, name in HISTOGRAMS.items()}
+    names = {name: key for key, name in (HISTOGRAMS | TOKEN_HISTOGRAMS).items()}
     counter_names = {name: key for key, name in COUNTERS.items()}
     for line in text.splitlines():
         match = _LINE.match(line)
@@ -76,16 +90,71 @@ def scrape(url: str) -> dict[str, Any] | None:
     return {"histograms": histograms, "counters": counters}
 
 
-# Requests running now on every engine of one server; 0 if unreachable. A profile window waits
-# for this, so it records steps under load.
-def running(url: str) -> float:
+# The gauges of one server now; None if unreachable.
+def gauges(url: str) -> dict[str, Any] | None:
     try:
         with urlopen(f"{url.rstrip('/')}/metrics", timeout=10) as response:
             text = response.read().decode()
     except (OSError, ValueError):
-        return 0.0
-    return sum(float(match[3]) for match in map(_LINE.match, text.splitlines())
-               if match and match[1] == "vllm:num_requests_running")
+        return None
+    values: dict[str, Any] = {key: 0.0 for key in GAUGES} | {"kv_usage": 0.0, "waiting_by_reason": {}}
+    names = {name: key for key, name in GAUGES.items()}
+    for match in filter(None, map(_LINE.match, text.splitlines())):
+        name, labels, value = match[1], match[2] or "", float(match[3])
+        if name in names:
+            values[names[name]] += value
+        elif name == KV_USAGE:
+            values["kv_usage"] = max(values["kv_usage"], value)
+        elif name == WAITING_BY_REASON and (reason := _REASON.search(labels)):
+            values["waiting_by_reason"][reason[1]] = values["waiting_by_reason"].get(reason[1], 0.0) + value
+    return values
+
+
+# Requests running now on every engine of one server; 0 if unreachable. A profile window waits
+# for this, so it records steps under load.
+def running(url: str) -> float:
+    return (gauges(url) or {}).get("running", 0.0)
+
+
+def _spread(values: list[float]) -> dict[str, float]:
+    return {"mean": round(statistics.fmean(values), 3), "max": round(max(values), 3)}
+
+
+class Sampler:
+    """Read every server's gauges each SAMPLE_SECONDS until stop(); stop() returns, per role, the
+    mean and max of running and waiting requests, waiting by reason, and KV-cache use. Means use
+    only the samples with requests in the server, so the client's start-up does not dilute them."""
+
+    def __init__(self, urls: dict[str, str]) -> None:
+        self.urls, self.samples = urls, {role: [] for role in urls}
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="metrics-sampler", daemon=True)
+        self.thread.start()
+
+    def run(self) -> None:
+        while not self.done.is_set():
+            for role, url in self.urls.items():
+                value = gauges(url)
+                if value is not None:
+                    self.samples[role].append(value)
+            self.done.wait(SAMPLE_SECONDS)
+
+    def stop(self) -> dict[str, dict[str, Any] | None]:
+        self.done.set()
+        self.thread.join()
+        result: dict[str, dict[str, Any] | None] = {}
+        for role, samples in self.samples.items():
+            samples = [s for s in samples if s["running"] + s["waiting"] > 0] or samples
+            if not samples:
+                result[role] = None
+                continue
+            reasons = sorted({reason for sample in samples for reason in sample["waiting_by_reason"]})
+            result[role] = {
+                "samples": len(samples),
+                **{key: _spread([sample[key] for sample in samples]) for key in (*GAUGES, "kv_usage")},
+                "waiting_by_reason": {r: _spread([s["waiting_by_reason"].get(r, 0.0) for s in samples]) for r in reasons},
+            }
+        return result
 
 
 def _quantile(buckets: dict[float, float], count: float, q: float) -> float | None:
@@ -122,6 +191,12 @@ def difference(before: dict[str, Any] | None, after: dict[str, Any] | None) -> d
                 for p in (50, 90, 99)
             },
         }
+    for key in TOKEN_HISTOGRAMS:
+        a, b = before["histograms"][key], after["histograms"][key]
+        count = b["count"] - a["count"]
+        buckets = {bound: b["buckets"][bound] - a["buckets"].get(bound, 0.0) for bound in b["buckets"]}
+        result[key] = {"steps": count, "mean": (b["sum"] - a["sum"]) / count if count > 0 else None,
+                       **{f"p{p}": _quantile(buckets, count, p / 100) for p in (50, 90, 99)}}
     result["counters"] = {key: after["counters"][key] - before["counters"][key] for key in COUNTERS}
     return result
 

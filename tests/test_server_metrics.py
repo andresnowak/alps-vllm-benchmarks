@@ -33,7 +33,7 @@ class ServerMetricsTests(unittest.TestCase):
         queue = data["histograms"]["queue"]
         self.assertEqual((queue["sum"], queue["count"]), (4.0, 8.0))
         self.assertEqual(queue["buckets"][0.5], 4.0)
-        self.assertEqual(data["counters"], {"prefix_cache_queries": 2000.0, "prefix_cache_hits": 600.0})
+        self.assertEqual(data["counters"], {"prefix_cache_queries": 2000.0, "prefix_cache_hits": 600.0, "preemptions": 0.0})
 
     def test_difference_keeps_only_this_invocation(self) -> None:
         empty = {"0.5": 0, "1.0": 0, "+Inf": 0}
@@ -51,6 +51,41 @@ class ServerMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(result["queue"]["p50_ms"], 500.0)
         self.assertAlmostEqual(result["queue"]["p99_ms"], 990.0)
         self.assertEqual(result["counters"]["prefix_cache_hits"], 1000.0)
+
+    def test_gauges_sum_engines_and_keep_the_fullest_kv_cache(self) -> None:
+        body = b"""vllm:num_requests_running{engine="0"} 16.0
+vllm:num_requests_running{engine="1"} 12.0
+vllm:num_requests_waiting{engine="0"} 3.0
+vllm:kv_cache_usage_perc{engine="0"} 0.4
+vllm:kv_cache_usage_perc{engine="1"} 0.9
+vllm:num_requests_waiting_by_reason{engine="0",reason="capacity"} 2.0
+vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 1.0
+"""
+        with mock.patch.object(server_metrics, "urlopen", return_value=io.BytesIO(body)):
+            values = server_metrics.gauges("http://server:8000")
+        self.assertEqual(values, {"running": 28.0, "waiting": 3.0, "kv_usage": 0.9, "waiting_by_reason": {"capacity": 3.0}})
+
+    def test_the_sampler_ignores_samples_before_the_load(self) -> None:
+        idle = {"running": 0.0, "waiting": 0.0, "kv_usage": 0.0, "waiting_by_reason": {}}
+        busy = [{"running": r, "waiting": w, "kv_usage": k, "waiting_by_reason": {}} for r, w, k in ((8, 0, 0.2), (16, 4, 0.5))]
+        with mock.patch.object(server_metrics, "gauges", return_value=None):
+            sampler = server_metrics.Sampler({"server": "http://server:8000"})
+            sampler.samples["server"] = [idle, idle, *busy]
+            result = sampler.stop()["server"]
+        self.assertEqual(result["running"], {"mean": 12.0, "max": 16.0})
+        self.assertEqual(result["kv_usage"]["max"], 0.5)
+        self.assertEqual(result["samples"], 2)
+
+    def test_step_tokens_and_preemptions_are_per_invocation(self) -> None:
+        def body(steps: int, tokens: float, preempted: float) -> bytes:
+            return "\n".join([f'vllm:iteration_tokens_total_bucket{{le="2048"}} {steps}',
+                              f'vllm:iteration_tokens_total_bucket{{le="+Inf"}} {steps}',
+                              f"vllm:iteration_tokens_total_sum {tokens}", f"vllm:iteration_tokens_total_count {steps}",
+                              f"vllm:num_preemptions_total {preempted}", ""]).encode()
+        with mock.patch.object(server_metrics, "urlopen", side_effect=[io.BytesIO(body(10, 5000, 1)), io.BytesIO(body(30, 45000, 4))]):
+            result = server_metrics.difference(server_metrics.scrape("u"), server_metrics.scrape("u"))
+        self.assertEqual((result["step_tokens"]["steps"], result["step_tokens"]["mean"]), (20, 2000.0))
+        self.assertEqual(result["counters"]["preemptions"], 3.0)
 
     def test_unreachable_endpoint_gives_none(self) -> None:
         with mock.patch.object(server_metrics, "urlopen", side_effect=OSError("no route")):

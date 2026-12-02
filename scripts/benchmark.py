@@ -84,6 +84,12 @@ SUMMARY_FIELDS = (
     "server_p99_queue_ms",
     "server_mean_prefill_ms",
     "server_mean_decode_ms",
+    # From the gauges sampled during the passes and the step and preemption counters (server_metrics.py).
+    "server_mean_running",
+    "server_max_waiting",
+    "server_max_kv_usage",
+    "server_mean_step_tokens",
+    "server_preemptions",
     # Validity status and flag ids of the point (validity.py), e.g. "warn: overloaded".
     "validity",
 )
@@ -686,11 +692,25 @@ def server_summary(
         ]
         return statistics.fmean(values) if values else None
 
+    # Gauges and counters of a role over the passes: running requests and KV use where requests
+    # decode, waiting requests and step sizes where prompts are scheduled.
+    def over(role: str, pick: Any, combine: Any = statistics.fmean) -> float | None:
+        values = [v for v in (pick((record or {}).get(role) or {}) for record in records) if v is not None]
+        return combine(values) if values else None
+
+    def gauge(name: str, stat: str) -> Any:
+        return lambda row: ((row.get("gauges") or {}).get(name) or {}).get(stat)
+
     return {
         "server_mean_queue_ms": mean("queue", "mean_ms"),
         "server_p99_queue_ms": mean("queue", "p99_ms"),
         "server_mean_prefill_ms": mean("prefill", "mean_ms"),
         "server_mean_decode_ms": mean("decode", "mean_ms"),
+        "server_mean_running": over(decode_role, gauge("running", "mean")),
+        "server_max_waiting": over(prompt_role, gauge("waiting", "max"), max),
+        "server_max_kv_usage": over(decode_role, gauge("kv_usage", "max"), max),
+        "server_mean_step_tokens": over(prompt_role, lambda row: (row.get("step_tokens") or {}).get("mean")),
+        "server_preemptions": over(decode_role, lambda row: (row.get("counters") or {}).get("preemptions"), sum),
     }
 
 
@@ -1453,6 +1473,7 @@ def main() -> int:
                 )
                 extra = {}
                 metrics_before = server_metrics.scrape_all(metric_urls)
+                sampler = server_metrics.Sampler(metric_urls)
                 if point.get("driver") == agentx.DRIVER:
                     log_status(
                         f"{point_label}: starting; dataset={point['dataset']} "
@@ -1490,9 +1511,13 @@ def main() -> int:
                     result, total_input_tokens = load_benchmark_result(
                         raw_file, point, effective_input_len
                     )
+                sampled = sampler.stop()
                 point_metrics = server_metrics.difference_all(
                     metrics_before, server_metrics.scrape_all(metric_urls)
                 )
+                for role, record in point_metrics.items():
+                    if record is not None:
+                        record["gauges"] = sampled.get(role)
                 server_measures[point["name"]].append(point_metrics)
                 missing_metrics = BENCHER_MEASURES.keys() - result.keys()
                 if missing_metrics:
