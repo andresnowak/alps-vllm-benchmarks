@@ -49,7 +49,14 @@ class TraceSummaryTests(unittest.TestCase):
     def test_kernel_classes(self) -> None:
         cases = {"chunk_kda_fwd_kernel_h": "linear_attention", "deep_gemm::fp8_gemm_kernel": "gemm",
                  "void at::native::sbtopk::gatherTopK": "quant_routing", "_sssglu_and_mul_kernel": "other",
-                 "deep_ep::internode::dispatch": "communication"}
+                 "deep_ep::internode::dispatch": "communication",
+                 # DeepGEMM's grouped GEMMs are the MoE experts; its normal ones are dense (job 5515556).
+                 "void deep_gemm::sm90_fp8_gemm_1d2d_impl<(cute::UMMA::Major)0, 0u, 3840u, 1792u, 132u, "
+                 "(deep_gemm::GemmType)1, cutlass::bfloat16_t>": "moe",
+                 "void deep_gemm::sm90_fp8_gemm_1d2d_impl<(cute::UMMA::Major)0, 0u, 1792u, 1920u, 132u, "
+                 "(deep_gemm::GemmType)2, cutlass::bfloat16_t>": "moe",
+                 "void deep_gemm::sm90_fp8_gemm_1d2d_impl<(cute::UMMA::Major)0, 0u, 3840u, 3584u, 132u, "
+                 "(deep_gemm::GemmType)0, cutlass::bfloat16_t>": "gemm"}
         for name, label in cases.items():
             self.assertEqual(trace_summary.kernel_class(name), label, name)
 

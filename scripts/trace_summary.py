@@ -28,7 +28,9 @@ from typing import Any
 # Kernel classes by name, in order; the first pattern that matches wins.
 CLASSES = (
     ("communication", r"nccl|deep_?ep|uccl|all_?reduce|all_?gather|reduce_?scatter|sendrecv|cross_device|dispatch|combine"),
-    ("moe", r"fused_moe|moe|expert"),
+    # DeepGEMM names its kernels by GEMM type: the grouped ones (1 contiguous, 2 masked) are the
+    # MoE expert GEMMs; type 0 (normal) is a dense GEMM (job 5515556).
+    ("moe", r"fused_moe|moe|expert|deep_gemm::.*GemmType\)[12]\b|GemmType::\w*Grouped|m_grouped"),
     ("attention", r"flash|fmha|attn|attention|paged|mla"),
     ("linear_attention", r"kda|gated_delta|gla|causal_conv|recurrent|mamba|ssm"),
     ("gemm", r"gemm|nvjet|cutlass|cublas|xmma|wgmma|_mm_|\bmm\b|matmul|triton_\w*mm"),
