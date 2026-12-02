@@ -15,9 +15,11 @@ Measurements this repository records are named as they appear in `summary.tsv` a
 
 - **Name the target first.** An experiment optimizes for one kind of traffic: general serving
   (standard, mixed text, Poisson arrivals, multi-turn chat) or agentic work (AgentX sessions, then
-  poisson-agentic). The target picks the suite, and the suite picks the frontier the run is judged
-  on; a win on random-token concurrency says little about agentic sessions. AgentX is the closest
-  to real agentic traffic.
+  poisson-agentic). The target picks the judging suites (`TARGET_SUITES` in `scripts/frontier.py`:
+  general → pareto-decode-c1024 and poisson-decode, agentic → AgentX), and their request shapes
+  are the frontiers the run is judged on. A run on other shapes is a diagnostic: good for finding
+  a cause, but it gets no verdict. A win on random-token concurrency says little about agentic
+  sessions. AgentX is the closest to real agentic traffic.
 - **Theory first.** Kernels can always get better (FlashAttention reached a floor that attention
   kernels were far from), so measured numbers never show the limit. Before reading a profile,
   work out from the architecture what bounds each step: weight and KV bytes against HBM
@@ -28,6 +30,9 @@ Measurements this repository records are named as they appear in `summary.tsv` a
   (1000 / TPOT) within the serving targets (`scripts/frontier.py`). A change counts when it moves
   that frontier by more than the pass spread (about 5%) at the same or a higher per-user speed,
   not when one point improves. Fewer GPUs at the same speed is better, so the axis is per GPU.
+  A frontier is per model and request shape (client, dataset, lengths, arrival mode), across suite
+  files. Its score is the mean output per GPU over 20-100 tok/s per user; a speed band with no
+  measured point is where the curve is weakest known, so aim the next run at it.
 
 ## Classes
 

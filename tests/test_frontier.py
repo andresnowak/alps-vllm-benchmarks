@@ -2,31 +2,40 @@ from __future__ import annotations
 
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import frontier
+import loop_config
 
 
 def run(run_id: str, points: dict[str, tuple[float, float]], nodes: int = 1, profile: str = "chonk",
-        suite: str = "s1", ttft: float = 300.0) -> dict:
-    """points: name -> (mean TPOT ms, output tok/s of the deployment); all 1024 in, 128 out."""
+        suite: str = "benchmarks/x.tsv", ttft: float = 300.0, output_len: int = 128) -> dict:
+    """points: name -> (mean TPOT ms, output tok/s of the deployment); all 1024 in."""
     return {
         "run_id": run_id, "status": "complete", "scenario": {"model_profile": profile},
-        "suite": {"sha256": suite, "path": "benchmarks/x.tsv"}, "topology": {"nodes": nodes, "gpus_per_node": 4},
-        "points": [{"name": name, "dataset": "random", "input_len": 1024, "output_len": 128,
+        "suite": {"sha256": suite, "path": suite}, "topology": {"nodes": nodes, "gpus_per_node": 4},
+        "points": [{"name": name, "dataset": "random", "input_len": 1024, "output_len": output_len, "concurrency": 8,
                     "aggregate": {"mean_tpot_ms": {"mean": tpot}, "p99_tpot_ms": {"mean": tpot * 1.2},
                                   "mean_ttft_ms": {"mean": ttft}, "output_throughput": {"mean": out}}}
                    for name, (tpot, out) in points.items()],
     }
 
 
+# Per user 100 / 50 / 25 tok/s; per GPU 25 / 400 / 1000 tok/s.
 BASE = run("base", {"c1": (10.0, 100.0), "c16": (20.0, 1600.0), "c64": (40.0, 4000.0)})
+SHAPE = "serve/random/1024/128/closed"
 
 
 class FrontierTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = unittest.mock.patch.object(loop_config, "PATH", Path("/nonexistent/config.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_a_better_point_at_the_same_user_speed_moves_the_frontier(self) -> None:
         new = run("new", {"c16": (20.0, 2000.0)})
         result = frontier.position("new", [BASE, new])
@@ -48,16 +57,33 @@ class FrontierTests(unittest.TestCase):
         late = run("late", {"c16": (20.0, 9000.0)}, ttft=1500.0)
         self.assertEqual(frontier.position("late", [BASE, late])["verdict"], "no point within the targets")
 
-    def test_workloads_are_kept_apart(self) -> None:
-        other_suite = run("spread", {"c16": (20.0, 100.0)}, suite="s2")
-        self.assertEqual(frontier.position("spread", [BASE, other_suite])["verdict"], "first run of this workload")
-        fp8 = run("fp8", {"c16": (20.0, 100.0)}, profile="chonk-fp8")
-        self.assertEqual(frontier.position("fp8", [BASE, fp8])["verdict"], "dominated")
+    def test_a_new_top_speed_must_be_clearly_faster(self) -> None:
+        barely = run("barely", {"c1": (9.8, 80.0)})   # 2% faster than base:c1, less per GPU
+        self.assertEqual(frontier.position("barely", [BASE, barely])["verdict"], "dominated")
+        faster = run("faster", {"c1": (8.0, 80.0)})   # 25% faster
+        self.assertEqual(frontier.position("faster", [BASE, faster])["verdict"], "moved the frontier")
 
-    def test_the_frontier_keeps_only_undominated_points(self) -> None:
-        worse = run("worse", {"c32": (30.0, 1000.0)})
-        front = frontier.position("worse", [BASE, worse])["frontier"]["/random/1024/128"]
-        self.assertEqual([p["point"] for p in front], ["base:c1", "base:c16", "base:c64"])
+    def test_frontiers_are_per_shape_across_suite_files_and_weights(self) -> None:
+        other_file = run("file", {"c16": (20.0, 100.0)}, suite="benchmarks/y.tsv", profile="chonk-fp8")
+        self.assertEqual(frontier.position("file", [BASE, other_file])["verdict"], "dominated")
+        longer = run("longer", {"c16": (20.0, 100.0)}, output_len=512)
+        self.assertEqual(frontier.position("longer", [BASE, longer])["verdict"], "first run of this shape")
+
+    def test_a_target_judges_only_the_shapes_of_its_suites(self) -> None:
+        judging = loop_config.DEFAULTS["target_suites"][0]["general"][0]
+        judge = run("judge", {"c16": (20.0, 1000.0)}, suite=judging, output_len=512)
+        same_shape = run("same", {"c16": (20.0, 2000.0)}, output_len=512)
+        runs = [BASE, judge, same_shape]
+        self.assertEqual(frontier.position("base", runs, "general")["verdict"], "diagnostic")
+        self.assertEqual(frontier.position("same", runs, "general")["verdict"], "moved the frontier")
+        self.assertEqual(frontier.position("same", runs)["shapes"]["serve/random/1024/512/closed"]["judged"], True)
+
+    def test_the_score_is_the_mean_of_the_staircase_and_bands_show_unmeasured_speeds(self) -> None:
+        shape = frontier.position("base", [BASE])["shapes"][SHAPE]
+        # 20-25: 1000, 25-50: 400, 50-100: 25 per GPU, over 80 tok/s per user.
+        self.assertEqual(shape["score_after"], round((5 * 1000 + 25 * 400 + 50 * 25) / 80, 1))
+        self.assertEqual([b["measured"] for b in shape["bands"]], [True, True, False, False])
+        self.assertEqual([p["point"] for p in shape["frontier"]], ["base:c1", "base:c16", "base:c64"])
 
 
 if __name__ == "__main__":
