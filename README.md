@@ -594,6 +594,23 @@ raw/<point>/repetition-<n>.json  Original vLLM result for each measured repetiti
 warmup/<point>.json              Unmeasured full-suite warmup result for each point
 ```
 
+### Profiles: where the step time goes
+
+Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA activity only); armed
+but idle it records nothing and costs nothing. After the last measured pass, `benchmark.py`
+replays the suite's lowest- and highest-load vllm bench points (`PROFILE_POINTS` names others, or
+`none`) and opens one window in each, once requests are running: every worker records
+`TORCH_PROFILE_STEPS` (20) engine steps, with kernels inside CUDA graphs, NCCL/DeepEP kernels and
+idle gaps, as one Chrome trace per rank (Perfetto opens them). The windows come last because after
+one, TTFT stays about 11% higher at low load. Traces go to `$PROFILE_ROOT/run-<job>/` (by default
+`/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/profiles`, gzipped after the run); the manifest's
+`profiles` records the path relative to that root, each window and any failure, which does not fail
+the run (`scripts/profiling.py`).
+
+For HBM bandwidth, SM and tensor-core activity and NVLink traffic, run a profiling job with
+`+nsys+nsys-gpu-metrics`: Nsight Systems wraps the servers and records one 5 s window on the
+highest-load point. Idle nsys adds 7-9% TTFT, so compare speed only between runs without it.
+
 ### Routing profile: which experts the tokens use (MoE models)
 
 `benchmarks/routing.tsv` times nothing. It records which experts each token goes to in every MoE

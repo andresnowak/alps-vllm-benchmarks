@@ -1,0 +1,7 @@
+{
+  "id": "nsys-gpu-metrics",
+  "description": "Compose after nsys: sample GPU hardware counters of every local GPU at 1 kHz during the window (DRAM read/write, SM and tensor-core activity, NVLink, C2C and PCIe traffic, clocks), as % of peak. Normal users may read them on Alps (RmProfilingAdminOnly 0). About 50 MB per window.",
+  "environment": {
+    "NSYS_GPU_METRICS_ARGS": "--gpu-metrics-devices=all --gpu-metrics-frequency=1000"
+  }
+}

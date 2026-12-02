@@ -76,6 +76,18 @@ def scrape(url: str) -> dict[str, Any] | None:
     return {"histograms": histograms, "counters": counters}
 
 
+# Requests running now on every engine of one server; 0 if unreachable. A profile window waits
+# for this, so it records steps under load.
+def running(url: str) -> float:
+    try:
+        with urlopen(f"{url.rstrip('/')}/metrics", timeout=10) as response:
+            text = response.read().decode()
+    except (OSError, ValueError):
+        return 0.0
+    return sum(float(match[3]) for match in map(_LINE.match, text.splitlines())
+               if match and match[1] == "vllm:num_requests_running")
+
+
 def _quantile(buckets: dict[float, float], count: float, q: float) -> float | None:
     # Linear interpolation inside the cumulative bucket that holds the quantile.
     if count <= 0:

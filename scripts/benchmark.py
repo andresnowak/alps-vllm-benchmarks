@@ -37,6 +37,7 @@ from script_utils import (
 )
 import agentx
 import multi_turn
+import profiling
 import routing
 import routing_analysis
 import server_metrics
@@ -943,6 +944,39 @@ def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], mani
         publish_jit_cache_after_warmup(args.logdir.resolve()))
 
 
+# Replay the chosen points with one profile window each (profiling.py), after the measured
+# passes. A failed replay or window is recorded and the run carries on.
+def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest: dict[str, Any],
+                output_dir: Path, raw_dir: Path, urls: dict[str, str]) -> None:
+    profiler = profiling.kind(manifest["scenario"])
+    chosen = profiling.chosen_points(points, profiler)
+    if not chosen:
+        return
+    record: dict[str, Any] = {
+        "profiler": profiler, "steps": os.getenv("TORCH_PROFILE_STEPS") if profiler == "torch" else None,
+        "dir": profiling.PROFILES | {"path": f"run-{os.getenv('SLURM_JOB_ID', 'local')}"}, "windows": [],
+    }
+    manifest["profiles"] = record
+    manifest["stages"]["profile_started_at"] = utc_now()
+    for point in chosen:
+        label = f"profile {point['name']}"
+        entry: dict[str, Any] = {"point": point["name"]}
+        record["windows"].append(entry)
+        try:
+            replay = profiling.replay_point(point)
+            result_file = raw_dir / point["name"] / "profile-replay.json"
+            command = build_benchmark_command(args, replay, result_file, label=f"{point['name']}-profile", warmups=0)
+            log_status(f"{label}: starting; replay prompts={replay['prompts']} profiler={profiler}")
+            thread = profiling.window(urls, profiler, entry)
+            run_bench_client(command, label, result_file, replay["prompts"])
+            thread.join()
+        except Exception as error:  # noqa: BLE001 - a failed window is recorded; the run carries on
+            entry["error"] = repr(error)
+        log_status(f"{label}: {'failed; ' + entry['error'] if 'error' in entry else 'complete'}")
+        atomic_json(output_dir / "manifest.json", manifest)
+    manifest["stages"]["profile_completed_at"] = utc_now()
+
+
 # Parse benchmark execution and provenance options.
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -1021,6 +1055,7 @@ def stage_seconds(stages: dict[str, str | None]) -> dict[str, float]:
         "smoke_and_cache": ("server_ready_at", "benchmark_started_at"),
         "warmup": ("benchmark_started_at", "warmup_completed_at"),
         "measurement": ("measurement_started_at", "measurement_completed_at"),
+        "profile": ("profile_started_at", "profile_completed_at"),
         "total": ("job_started_at", "completed_at"),
     }
     return {
@@ -1525,6 +1560,7 @@ def main() -> int:
         record_failure(manifest, output_dir, stage, error)
         raise
 
+    profile_run(args, points, manifest, output_dir, raw_dir, metric_urls)
     with (output_dir / "summary.tsv").open("w", newline="") as stream:
         # Multi-turn rows carry columns that the summary does not list.
         writer = csv.DictWriter(

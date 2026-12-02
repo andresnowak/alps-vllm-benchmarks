@@ -1,0 +1,12 @@
+{
+  "id": "nsys",
+  "description": "Profiling run: start every vLLM server under Nsight Systems instead of arming the torch profiler (scripts/serve-worker.sh, scripts/profiling.py). nsys records nothing until /start_profile (profiler-config cuda turns it into cudaProfilerStart in every worker), then one window of 5 s on the suite's highest-load point after the measured passes; the report goes to $PROFILE_ROOT/run-<job>/<role>-node<N>/nsys/. Idle nsys adds 7-9% TTFT at low load, so runs with this layer are for profiles, not for comparing speed. Compose with nsys-gpu-metrics for HBM, SM, tensor-core and NVLink activity.",
+  "server": {
+    "profiler-config": {
+      "profiler": "cuda"
+    }
+  },
+  "environment": {
+    "NSYS_PROFILE": "1"
+  }
+}

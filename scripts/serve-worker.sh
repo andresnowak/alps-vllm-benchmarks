@@ -99,6 +99,26 @@ CONFIG_ARGS=(--config "${CONFIG}")
 python -c 'import torch, vllm; print(f"torch={torch.__version__} cuda={torch.version.cuda} hip={torch.version.hip} vllm={vllm.__version__}")'
 SERVER_COMMAND=(vllm serve "${CONFIG_ARGS[@]}")
 
+# Profilers (scripts/profiling.py); the traces of this node go to PROFILE_DIR. The nsys layer
+# (NSYS_PROFILE=1, profiler-config cuda) wraps the server in Nsight Systems, which records the
+# first window only (repeat mode crashes nsys 2026.3.1). Otherwise the torch profiler is armed:
+# CUDA activity only, no stacks, plain JSON, TORCH_PROFILE_STEPS steps per window.
+PROFILE_DIR="${PROFILE_ROOT:-${LOGDIR}/profiles}/run-${SLURM_JOB_ID}/${role}-node${NODE_RANK}"
+if [[ "${NSYS_PROFILE:-0}" == "1" ]]; then
+  mkdir -p "${PROFILE_DIR}/nsys"
+  # shellcheck disable=SC2206
+  SERVER_COMMAND=(
+    nsys profile --capture-range=cudaProfilerApi --capture-range-end=stop
+    --trace=cuda,nvtx --sample=none --cpuctxsw=none ${NSYS_GPU_METRICS_ARGS:-}
+    --stats=false --force-overwrite=true --output="${PROFILE_DIR}/nsys/server"
+    "${SERVER_COMMAND[@]}"
+  )
+elif [[ "${TORCH_PROFILE:-0}" == "1" ]]; then
+  mkdir -p "${PROFILE_DIR}/torch"
+  SERVER_COMMAND+=(--profiler-config "$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_activities":["CUDA"],"torch_profiler_with_stack":false,"torch_profiler_dump_cuda_time_total":false,"torch_profiler_use_gzip":false,"ignore_frontend":true,"max_iterations":%d}' \
+    "${PROFILE_DIR}/torch" "${TORCH_PROFILE_STEPS:?TORCH_PROFILE_STEPS is required}")")
+fi
+
 # Record the config-only command executed by this node.
 python3 "${ROOT}/scripts/runtime-fingerprint.py" \
   --output "${LOGDIR}/runtime-${role}-node${NODE_RANK}.json" \

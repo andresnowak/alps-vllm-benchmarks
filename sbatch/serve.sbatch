@@ -149,6 +149,13 @@ RESULTS_ROOT="${RESULTS_ROOT:-${ROOT}/results}"
 # Persistent cache for benchmark clients installed at run time (uv packages, AgentX traces).
 # The EDF mounts the user's Ritom scratch, so the container sees the same path.
 CLIENT_CACHE="${CLIENT_CACHE:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/client-cache}"
+# Profiler traces (scripts/profiling.py): the torch profiler is armed in every server and records
+# TORCH_PROFILE_STEPS steps per window after the measured passes. Traces are large, so they go to
+# Ritom scratch; the run record stores their path relative to PROFILE_ROOT. TORCH_PROFILE=0 skips it.
+PROFILE_ROOT="${PROFILE_ROOT:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/profiles}"
+TORCH_PROFILE="${TORCH_PROFILE:-1}"
+TORCH_PROFILE_STEPS="${TORCH_PROFILE_STEPS:-20}"
+export PROFILE_ROOT TORCH_PROFILE TORCH_PROFILE_STEPS
 LOGDIR="${LOGROOT}/run-${SLURM_JOB_ID}"
 mkdir -p "${LOGDIR}" "${RESULTS_ROOT}"
 SLURM_BATCH_SCRIPT="${LOGDIR}/submitted-batch-script.sbatch"
@@ -438,6 +445,16 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
       --bencher-testbed "${BENCHER_TESTBED}" \
       --client-cache "${CLIENT_CACHE}"
   status "benchmark suite complete"
+  PROFILE_RUN_DIR="${PROFILE_ROOT}/run-${SLURM_JOB_ID}"
+  if [[ -d "${PROFILE_RUN_DIR}" ]]; then
+    # Where each GPU's time went, per window (scripts/trace_summary.py): the analysis reads this
+    # small summary, not the traces. A failed summary does not fail the job.
+    srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}" --cpus-per-task=72 \
+      "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/trace_summary.py" \
+      "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/summary.json" || status "trace summary failed"
+    # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now.
+    find "${PROFILE_RUN_DIR}" -name '*.pt.trace.json' -exec gzip -q {} +
+  fi
   echo "benchmark complete"
 elif [[ "${SMOKE_ONLY:-0}" == "1" ]]; then
   echo "smoke-only run complete"
