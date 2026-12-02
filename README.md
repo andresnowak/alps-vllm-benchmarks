@@ -644,6 +644,25 @@ token; decode points ask for 256 at temperature 0, so the output tokens give the
   `/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/routing-raw`; the manifest stores the path
   relative to that root.
 
+## Inference optimization harness
+
+`scripts/harness.py` runs an optimization loop over these benchmarks. Plain code drives it: an
+append-only ledger (`harness/ledger.jsonl`) and short, stateless ticks that check, submit and
+collect runs. An agent (`claude -p` or `pi -p`, read only) analyses each finished run, writes its
+notes and proposes at most two next runs. The loop runs up to 24 nodes on its own; a larger job
+waits for your approval, and kernel work goes to an interactive session. Design:
+[docs/harness.md](docs/harness.md).
+
+```bash
+H="uv run --no-project --python 3.12 scripts/harness.py"
+$H propose --model-profile chonk-fp8 --scenario min-nodes-1+moe-triton \
+  --suite benchmarks/standard.tsv --target general --hypothesis "EP4 baseline"
+$H tick --submit             # check, submit within budget, collect finished jobs
+$H analyze e0001             # one agent call on a finished run (costs money)
+$H status                    # what waits for approval, runs, or finished
+$H approve e0002             # or reject; open/close for kernel work
+```
+
 ## Persistent JIT cache
 
 Compiler hot paths stay in container-local `/tmp`. Benchmark jobs run the full-suite warmup, then

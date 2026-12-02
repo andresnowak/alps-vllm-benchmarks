@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import argparse
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import harness
+
+PROPOSAL = {"model_profile": "chonk-fp8", "scenario": "min-nodes-1+moe-triton", "suite": "benchmarks/standard.tsv",
+            "hypothesis": "EP4 baseline", "target": "general", "kind": "benchmark", "by": "agent"}
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.slurm = {"sacct": "COMPLETED", "squeue": ""}
+        self.jobs = iter(range(777, 800))
+        for name, value in {"LEDGER": Path(directory.name) / "ledger.jsonl", "completed_runs": dict,
+                            "run": self.fake_run, "run_of_job": lambda job: None, "job_event": lambda job: None}.items():
+            patcher = mock.patch.object(harness, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_run(self, command: list[str]) -> str:
+        if command[0] in ("sacct", "squeue"):
+            return self.slurm[command[0]]
+        self.submitted = command
+        return f"Submitted batch job {next(self.jobs)}"
+
+    def propose(self, **changes: object) -> str:
+        with mock.patch("builtins.print"):
+            harness.propose(argparse.Namespace(command="propose", **{**PROPOSAL, "nodes": None, "parent": None, **changes}))
+        return f"e{len(harness.experiments()):04d}"
+
+    def state(self, experiment: str) -> dict:
+        return harness.experiments()[experiment]
+
+
+class HarnessTests(Base):
+    def test_a_checked_proposal_is_queued_and_a_dry_tick_submits_nothing(self) -> None:
+        experiment = self.propose()
+        with mock.patch("builtins.print") as printed:
+            harness.tick(submit=False)
+        self.assertEqual(self.state(experiment)["state"], "queued")
+        self.assertEqual(self.state(experiment)["nodes"], 1)
+        self.assertIn("would submit", printed.call_args.args[0])
+
+    def test_submitting_records_the_job(self) -> None:
+        experiment = self.propose()
+        harness.tick(submit=True)
+        self.assertEqual((self.state(experiment)["state"], self.state(experiment)["job"]), ("submitted", "777"))
+        self.assertIn("--benchmark-suite", self.submitted)
+
+    def test_large_jobs_wait_for_approval(self) -> None:
+        large = self.propose(model_profile="glm-5.3", scenario="baseline", nodes=32)
+        rejected = self.propose(model_profile="glm-5.3", scenario="baseline", nodes=40)
+        harness.tick(submit=True)
+        self.assertIn("32 nodes", self.state(large)["reason"])
+        harness.decide(argparse.Namespace(command="approve", id=large, reason=None))
+        harness.decide(argparse.Namespace(command="reject", id=rejected, reason="not now"))
+        harness.tick(submit=True)
+        self.assertEqual(self.state(large)["state"], "submitted")
+        self.assertEqual(self.state(rejected)["state"], "rejected")
+
+    def test_kernel_work_goes_to_an_interactive_session_and_is_never_submitted(self) -> None:
+        kernel = self.propose(kind="kernel", by="user")
+        harness.tick(submit=True)
+        self.assertEqual(self.state(kernel)["state"], "kernel-work")
+        with self.assertRaisesRegex(SystemExit, "not awaiting approval"):
+            harness.decide(argparse.Namespace(command="approve", id=kernel, reason=None))
+        harness.tick(submit=True)
+        self.assertEqual(self.state(kernel)["state"], "kernel-work")
+        harness.close(argparse.Namespace(id=kernel, reason="patch merged; benchmark proposed as e0009"))
+        self.assertEqual(self.state(kernel)["state"], "closed")
+
+    def test_only_waiting_experiments_can_be_decided(self) -> None:
+        experiment = self.propose()
+        with self.assertRaisesRegex(SystemExit, "not awaiting approval"):
+            harness.decide(argparse.Namespace(command="approve", id=experiment, reason=None))
+
+    def test_a_run_that_exists_is_not_run_again(self) -> None:
+        experiment = self.propose()
+        harness.tick(submit=False)
+        key = self.state(experiment)["key"]
+        with mock.patch.object(harness, "completed_runs", lambda: {key: "run-1"}):
+            harness.tick(submit=True)
+        self.assertEqual((self.state(experiment)["state"], self.state(experiment)["run_id"]), ("duplicate", "run-1"))
+
+    def test_an_unknown_scenario_is_invalid(self) -> None:
+        experiment = self.propose(scenario="no-such-layer")
+        harness.tick(submit=True)
+        self.assertEqual(self.state(experiment)["state"], "invalid")
+
+    def test_finished_jobs_are_collected_and_retriable_failures_retried_once(self) -> None:
+        done, flaky = self.propose(), self.propose(suite="benchmarks/pareto-decode.tsv")
+        harness.tick(submit=True)
+        jobs = {self.state(done)["job"]: {"status": "complete", "run_id": "r1", "validity": {"status": "ok"}}}
+        error = {"error": {"type": "connection-reset", "retriable": True}}
+        with mock.patch.object(harness, "run_of_job", jobs.get), mock.patch.object(harness, "job_event", lambda job: error):
+            harness.tick(submit=True)
+            self.assertEqual(self.state(done)["state"], "done")
+            self.assertEqual((self.state(flaky)["state"], self.state(flaky)["job"]), ("submitted", "779"))
+            harness.tick(submit=True)
+        self.assertEqual(self.state(flaky)["state"], "failed")
+
+
+class LineageTests(Base):
+    def test_the_lineage_walks_parent_runs_newest_first(self) -> None:
+        first, second, third = self.propose(), self.propose(), self.propose()
+        harness.append(first, "analyzed", run_id="r1", verdict="first run")
+        harness.append(second, "analyzed", run_id="r2", parent="r1", verdict="moved the frontier", bottleneck="L")
+        harness.append(third, "done", run_id="r3", parent="r2")
+        lines = harness.lineage(self.state(third), harness.experiments())
+        self.assertTrue(lines[0].startswith("r2 (experiment e0002)") and "moved the frontier" in lines[0])
+        self.assertTrue(lines[1].startswith("r1 (experiment e0001)"))
+        outside = self.propose(parent="r-old")
+        self.assertEqual(harness.lineage(self.state(outside), harness.experiments()), ["r-old (outside this loop); notes: none"])
+
+
+class KernelTests(Base):
+    def kernel(self, **evidence: object) -> str:
+        return self.propose(kind="kernel", by="opus-5.5", evidence={"bottleneck": "F", "floor_gap": 2.0,
+                            "profiled_run": "run-p", "tried": ["e0001"], **evidence})
+
+    def test_an_agent_kernel_proposal_needs_a_profile_room_and_tried_changes(self) -> None:
+        tried = self.propose()
+        harness.append(tried, "analyzed")
+        with mock.patch.object(harness, "profiled", lambda run: run == "run-p"):
+            unprofiled, small, untried, good = (self.kernel(profiled_run="run-x"), self.kernel(floor_gap=1.1),
+                                                self.kernel(tried=[]), self.kernel())
+            harness.tick(submit=True)
+        self.assertIn("profiling run first", self.state(unprofiled)["reason"])
+        self.assertIn("not enough room", self.state(small)["reason"])
+        self.assertIn("tried in this loop", self.state(untried)["reason"])
+        self.assertEqual(self.state(good)["state"], "kernel-work")
+
+    def test_open_writes_the_brief_starts_a_session_and_resumes_it(self) -> None:
+        kernel = self.propose(kind="kernel", by="user")
+        harness.tick(submit=True)
+        commands = []
+        with mock.patch.object(harness.os, "execvp", lambda name, command: commands.append(command)), \
+                mock.patch.object(harness.os, "chdir"), mock.patch("builtins.print"), \
+                mock.patch.dict(harness.os.environ, {"NOTES_ROOT": str(harness.LEDGER.parent / "notes")}):
+            harness.open_session(argparse.Namespace(id=kernel, agent="opus-5.5", effort=None))
+            harness.open_session(argparse.Namespace(id=kernel, agent="opus-5.5", effort=None))
+        session = self.state(kernel)["session"]
+        self.assertEqual(commands[0][commands[0].index("--session-id") + 1], session)
+        self.assertEqual(commands[1], ["claude", "--resume", session])
+        self.assertIn("Kernel work", Path(self.state(kernel)["brief"]).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
