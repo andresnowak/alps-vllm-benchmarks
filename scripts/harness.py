@@ -1,44 +1,9 @@
 #!/usr/bin/env -S uv run --no-project --python 3.12 -- python
 """Driver of the optimization loop: proposals in, Slurm jobs out, results back, all in a ledger.
 
-The ledger (harness/ledger.jsonl, or $HARNESS_LEDGER) is an append-only list of events; the
-state of an experiment is its last event. Nothing waits in memory, so the driver runs as short
-ticks and an approval can come a day later.
-
-    propose   add an experiment: model profile, scenario, suite, parent run, hypothesis
-    adopt     RUN_ID: start a line from a complete run the loop did not submit
-    tick      collect finished jobs (retry a retriable failure once), check new proposals,
-              submit what the budget allows (--submit; without it, print the commands only)
-    analyze   ID: one agent call on a finished run (harness_agent.py); the driver writes the
-              agent's notes to the run's NOTES.md and adds its proposals (parent = the run)
-    loop      tick, submit and analyse every interval_s until max_analyses new analyses, max_hours,
-              or nothing is left (--set KEY=VALUE changes settings first)
-    config    list the settings (loop_config.py, harness/config.json), or set one: config KEY VALUE
-    status    what waits for approval or kernel work, what runs, what finished
-    approve / reject ID
-    open      ID: start (or resume) the interactive session for a kernel-work item, with its brief
-    close     ID: end a kernel-work item once the change is done (or dropped)
-
-Your instructions for the agent: harness/instructions.md for the whole loop (read at every
-analysis, so you can change it any time), and `propose --instructions` for one line (its child
-proposals inherit it). The numbers below are settings (loop_config.py).
-
-Checks of a proposal: the scenario resolves; no complete run of the same model profile,
-scenario, suite file and node count exists (in results/ or the ledger); the loop's jobs stay
-within max_loop_nodes nodes and the user's running nodes within max_user_nodes. A proposal over
-max_loop_nodes waits for approval; an approved one is checked again when it is submitted.
-Kernel or library work is never run by the loop: it is handed to an interactive session (Claude
-Code or Pi, `open ID`), where a person sees and steers the code change. An agent's kernel
-proposal must first pass the gate: a profiled run, a part at least kernel_min_gap above its floor,
-and setting or layout changes of this loop already tried; otherwise it is refused, with the reason
-in the ledger for the next analysis. Its brief is the proposal's hypothesis,
-with the analysis in the parent run's notes; `close ID` ends it, and the benchmark of the change is proposed like any other experiment.
-A setting no layer has yet (a vLLM option or an environment variable, no code) is a `kind: layer`
-proposal: the driver writes its settings layer to config/scenarios/ and runs it like a benchmark.
-`status` lists the layers it wrote that are not committed yet.
-A line (a run and its parent runs) ends after line_stop runs in a row that did not move the
-frontier: the driver refuses an agent's next proposal from it, so the agent must start from
-another run.
+The ledger (harness/ledger.jsonl, or $HARNESS_LEDGER) is an append-only list of events; an
+experiment's state is its last event, so the driver runs as short stateless ticks. Commands,
+rules and settings: docs/harness.md.
 """
 
 from __future__ import annotations
@@ -46,7 +11,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import glob
-import hashlib
 import json
 import os
 import re
@@ -68,7 +32,14 @@ import harness_agent
 import loop_config
 import scenario
 from scenario import DISAGGREGATED_LAYER_KEYS, resolve_scenario, select_nodes
-from script_utils import file_sha256
+from script_utils import (
+    DEFAULT_MODEL_PROFILE,
+    NOTES,
+    canonical_sha256,
+    file_sha256,
+    notes_folder,
+    root_dir,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = Path(os.getenv("HARNESS_LEDGER") or ROOT / "harness" / "ledger.jsonl")
@@ -79,9 +50,6 @@ ACTIVE = ("submitted",)
 OPEN = ("proposed", "queued", "approved", "submitted", "done")
 # Events of the loop runner itself, under the id LOOP; they are not experiments.
 LOOP = "loop"
-# The keys of a layer the loop may write: settings that compose with any scenario, no layout.
-LAYER_KEYS = DISAGGREGATED_LAYER_KEYS
-SETTINGS = ("server", "role_server", "environment")
 # Frontier verdicts that count as progress for a line.
 MOVED = ("moved", "first run")
 TERMINAL_SLURM = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "PREEMPTED")
@@ -154,10 +122,15 @@ def completed_runs() -> dict[str, str]:
         manifest = json.loads(Path(path).read_text())
         if manifest.get("status") != "complete":
             continue
-        key = identity(manifest["scenario"].get("model_profile", "glm-5.3"), manifest["scenario"]["id"],
+        key = identity(manifest["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE), manifest["scenario"]["id"],
                        manifest["suite"]["sha256"], manifest["topology"]["nodes"])
         found[key] = manifest["run_id"]
     return found
+
+
+def manifest(run_id: str) -> dict[str, Any] | None:
+    path = RESULTS / run_id / "manifest.json"
+    return json.loads(path.read_text()) if path.is_file() else None
 
 
 def run_of_job(job: str) -> dict[str, Any] | None:
@@ -183,7 +156,7 @@ def collect(state: dict[str, dict[str, Any]]) -> None:
                    frontier=verdict(manifest["run_id"], record.get("target")))
             continue
         error = (manifest or {}).get("error_class") or ((job_event(record["job"]) or {}).get("error")) or {}
-        if error.get("retriable") and record["attempts"] <= loop_config.get("retries"):
+        if error.get("retriable") and record["attempts"] <= loop_config.settings()["retries"]:
             append(record["id"], "queued", retry_of=record["job"], error=error)
         else:
             append(record["id"], "failed", error=error or {"type": "unknown", "evidence": job_state(record["job"])})
@@ -199,22 +172,19 @@ def verdict(run_id: str, target: str | None) -> str:
 
 # A run with a profile: torch windows that recorded, or the nsys layer.
 def profiled(run_id: str) -> bool:
-    path = RESULTS / run_id / "manifest.json"
-    if not path.is_file():
+    record = manifest(run_id)
+    if record is None:
         return False
-    manifest = json.loads(path.read_text())
-    windows = (manifest.get("profiles") or {}).get("windows") or []
-    return any("error" not in window for window in windows) or "nsys" in manifest["scenario"]["id"].split("+")
+    windows = (record.get("profiles") or {}).get("windows") or []
+    return any("error" not in window for window in windows) or "nsys" in record["scenario"]["id"].split("+")
 
 
 # Why an agent's kernel proposal may not go to an interactive session yet, or None if it may.
 def kernel_gate(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> str | None:
-    if record.get("by", "user") == "user":
-        return None
     evidence = record.get("evidence") or {}
     if not profiled(evidence.get("profiled_run") or ""):
         return "no profiled run behind it: propose a profiling run first"
-    gap = loop_config.get("kernel_min_gap")
+    gap = loop_config.settings()["kernel_min_gap"]
     if (evidence.get("floor_gap") or 0) < gap:
         return f"floor gap {evidence.get('floor_gap')} < {gap}: not enough room for a kernel"
     if not [t for t in evidence.get("tried") or [] if (state.get(t) or {}).get("state") in ("analyzed", "done")]:
@@ -225,13 +195,8 @@ def kernel_gate(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> str
 # Why an agent may not extend the line of its parent run (the last line_stop runs of the line
 # did not move the frontier; diagnostics count as not moving), or None if it may.
 def line_stopped(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> str | None:
-    if record.get("by", "user") == "user":
-        return None
-    by_run = {r["run_id"]: r for r in state.values() if r.get("run_id")}
-    line, parent, length = [], record.get("parent"), loop_config.get("line_stop")
-    while parent in by_run and len(line) < length:
-        line.append(by_run[parent])
-        parent = by_run[parent].get("parent")
+    length = loop_config.settings()["line_stop"]
+    line = [exp for _, (_, exp) in zip(range(length), ancestors(record, state)) if exp]
     if len(line) < length or any(str(r.get("frontier", "")).startswith(MOVED) for r in line):
         return None
     runs = ", ".join(f"{r['id']} ({r.get('frontier')})" for r in line)
@@ -243,12 +208,13 @@ def line_stopped(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> st
 def write_layer(layer: Any, scenario_id: str) -> tuple[Path, bool]:
     if not isinstance(layer, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(layer.get("id", ""))):
         raise ValueError("a layer proposal needs a layer with an id of lowercase letters, digits and dashes")
-    extra = sorted(set(layer) - LAYER_KEYS)
+    # Settings that compose with any scenario; no layout.
+    extra = sorted(set(layer) - DISAGGREGATED_LAYER_KEYS)
     if extra:
         raise ValueError(f"layer {layer['id']} sets {', '.join(extra)}; the loop writes settings layers only "
-                         f"({', '.join(sorted(LAYER_KEYS))})")
-    if not str(layer.get("description", "")).strip() or not any(layer.get(key) for key in SETTINGS):
-        raise ValueError(f"layer {layer['id']} needs a description and at least one of {', '.join(SETTINGS)}")
+                         f"({', '.join(sorted(DISAGGREGATED_LAYER_KEYS))})")
+    if not str(layer.get("description", "")).strip() or not (layer.keys() & {"server", "role_server", "environment"}):
+        raise ValueError(f"layer {layer['id']} needs a description and server, role_server or environment settings")
     if layer["id"] not in scenario_id.split("+"):
         raise ValueError(f"scenario {scenario_id} does not use layer {layer['id']}")
     path = scenario.SCENARIO_DIR / f"{layer['id']}.json"
@@ -278,15 +244,17 @@ def check(record: dict[str, Any], done: dict[str, str],
         return "invalid", {"reason": str(error)}
     if key in done:
         return "duplicate", {"run_id": done[key]}
-    stopped = line_stopped(record, state) if state is not None and record.get("kind") != "kernel" else None
+    # The line stop and the kernel gate apply to the agent's proposals, at proposal time.
+    by_agent = record.get("by", "user") != "user" and state is not None
+    stopped = line_stopped(record, state) if by_agent and record.get("kind") != "kernel" else None
     if stopped:
         return "line-stopped", {"reason": stopped}
     if record.get("kind") == "kernel":
-        refused = kernel_gate(record, state or {})
+        refused = kernel_gate(record, state) if by_agent else None
         if refused:
             return "kernel-refused", {"reason": refused}
         return "kernel-work", {"reason": "kernel or library work: do it in an interactive session (harness open)"}
-    limit = loop_config.get("max_loop_nodes")
+    limit = loop_config.settings()["max_loop_nodes"]
     if nodes > limit:
         return "awaiting-approval", {"nodes": nodes, "key": key, "reason": f"{nodes} nodes > {limit}"}
     return "queued", {"nodes": nodes, "key": key}
@@ -297,12 +265,12 @@ def submit_command(record: dict[str, Any]) -> list[str]:
             "--scenario", record["scenario"], "--benchmark-suite", record["suite"], "--nodes", str(record["nodes"])]
 
 
-def tick(submit: bool, analyze: bool = False, agent: str | None = None, effort: str | None = None) -> None:
+def tick(submit: bool, analyze: bool = False) -> None:
     advance(submit)
     if analyze:
         finished = [r["id"] for r in experiments().values() if r["state"] == "done"]
         for experiment in finished:
-            analyze_run(experiment, agent, effort)
+            analyze_run(experiment)
         if finished:
             # Check and submit the new proposals now, not a tick later.
             advance(submit)
@@ -354,34 +322,49 @@ def advance(submit: bool) -> None:
 
 # ---- Analysis -------------------------------------------------------------------------------
 
+# How an experiment stands, in a few words, for status and the agent's list of experiments.
+def outcome(r: dict[str, Any]) -> str:
+    error = r.get("error")
+    return str({"awaiting-approval": r.get("reason"), "invalid": r.get("reason"), "kernel-refused": r.get("reason"),
+                "line-stopped": r.get("reason"), "closed": r.get("close_reason"), "submitted": f"job {r.get('job')}",
+                "duplicate": f"same as {r.get('run_id')}", "done": f"{r.get('run_id')} ({r.get('validity')}; {r.get('frontier')})",
+                "failed": error.get("type") if isinstance(error, dict) else error, "analysis-failed": error,
+                "analyzed": f"{r.get('verdict')}; {r.get('bottleneck')}; next {r.get('proposals') or 'stop'}",
+                "kernel-work": f"parent {r.get('parent') or 'none'}; session {r.get('session') or 'none'}",
+                }.get(r["state"]) or "")
+
+
 def summary_line(record: dict[str, Any]) -> str:
-    outcome = {"analyzed": lambda: f"verdict: {record.get('verdict')}; bottleneck: {record.get('bottleneck')}",
-               "kernel-refused": lambda: f"refused: {record.get('reason')}",
-               "line-stopped": lambda: str(record.get("reason")),
-               "duplicate": lambda: f"same as {record.get('run_id')}",
-               "failed": lambda: f"failed: {(record.get('error') or {}).get('type')}"}.get(record["state"], str)()
     run = f" run {record['run_id']}" if record.get("run_id") else ""
+    done = outcome(record)
     return (f"{record['id']} {record['state']}{run}: {record.get('model_profile')} {record.get('scenario')} "
             f"{record.get('suite')} ({record.get('target')}) - {record.get('hypothesis', '')}"
-            + (f" => {outcome}" if outcome else ""))
+            + (f" => {done}" if done else ""))
 
 
-# The parent runs of an experiment, newest first: what each changed, its verdict and its notes.
-def lineage(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> list[str]:
+# The parent runs of an experiment, newest first, as (run id, experiment or None outside the loop);
+# the walk stops at a run outside the loop.
+def ancestors(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> Iterator[tuple[str, dict[str, Any] | None]]:
     by_run = {r["run_id"]: r for r in state.values() if r.get("run_id")}
-    lines, parent, seen = [], record.get("parent"), set()
+    parent, seen = record.get("parent"), set()
     while parent and parent not in seen:
         seen.add(parent)
-        path = RESULTS / parent / "manifest.json"
-        notes = harness_agent.notes_folder(json.loads(path.read_text())) / "NOTES.md" if path.is_file() else "none"
-        ancestor = by_run.get(parent)
-        if ancestor is None:
-            lines.append(f"{parent} (outside this loop); notes: {notes}")
-            break
-        lines.append(f"{parent} (experiment {ancestor['id']}): {ancestor.get('scenario')} {ancestor.get('suite')} - "
+        yield parent, by_run.get(parent)
+        if parent not in by_run:
+            return
+        parent = by_run[parent].get("parent")
+
+
+# What each parent run changed, its verdict and its notes, newest first.
+def lineage(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> list[str]:
+    lines = []
+    for run, ancestor in ancestors(record, state):
+        found = manifest(run)
+        notes = notes_folder(found) / "NOTES.md" if found else "none"
+        lines.append(f"{run} (outside this loop); notes: {notes}" if ancestor is None else
+                     f"{run} (experiment {ancestor['id']}): {ancestor.get('scenario')} {ancestor.get('suite')} - "
                      f"{ancestor.get('hypothesis', '')} => {ancestor.get('verdict', ancestor['state'])}; "
                      f"{ancestor.get('bottleneck', '')}; notes: {notes}")
-        parent = ancestor.get("parent")
     return lines
 
 
@@ -399,10 +382,6 @@ def instructions(record: dict[str, Any]) -> str:
     return "\n\n".join(parts) or "(none: use your judgment within the target)"
 
 
-def sha256(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
 # One agent call on a done experiment. The call runs outside the lock (it takes minutes); its
 # notes and proposals are written under it. A failed call is recorded and can be run again.
 def analyze_run(experiment: str, agent: str | None = None, effort: str | None = None) -> None:
@@ -411,22 +390,21 @@ def analyze_run(experiment: str, agent: str | None = None, effort: str | None = 
     record = experiments()[experiment]
     if record["state"] not in ("done", "analysis-failed"):
         raise SystemExit(f"{experiment} has no finished run to analyse ({record['state']})")
-    manifest = json.loads((RESULTS / record["run_id"] / "manifest.json").read_text())
+    run = manifest(record["run_id"])
     print(f"{experiment}: analysing {record['run_id']} with {agent}", flush=True)
     try:
         state = experiments()
         told = instructions(record)
-        text = harness_agent.prompt(record, manifest, frontier.position(record["run_id"], target=record.get("target")),
+        text = harness_agent.prompt(record, run, frontier.position(record["run_id"], target=record.get("target")),
                                     [summary_line(r) for r in state.values()], lineage(record, state), told)
-        result = harness_agent.analyze(agent, text, effort, harness_agent.readable_dirs(manifest))
+        result = harness_agent.analyze(agent, text, effort, harness_agent.readable_dirs(run))
     except Exception as error:  # noqa: BLE001 - recorded in the ledger, then reported
         with locked():
             append(experiment, "analysis-failed", agent=agent, error=repr(error)[-500:])
         print(f"{experiment}: analysis failed: {error!r}"[:600])
         return
-    notes = harness_agent.notes_folder(manifest) / "NOTES.md"
+    notes = notes_folder(run) / "NOTES.md"
     notes.parent.mkdir(parents=True, exist_ok=True)
-    effort = effort or harness_agent.AGENTS[agent]["effort"]
     with notes.open("a") as stream:
         stream.write(f"\n[{now()[:16]}] **Analysis by the loop ({agent}, {effort} effort; experiment {experiment})**\n\n"
                      f"{result['notes'].strip()}\n")
@@ -437,7 +415,7 @@ def analyze_run(experiment: str, agent: str | None = None, effort: str | None = 
                for proposal in result["proposals"]]
         append(experiment, "analyzed", agent=agent, effort=effort, verdict=result["verdict"],
                bottleneck=result["bottleneck"], stop=result["stop"], stop_reason=result.get("stop_reason"),
-               proposals=ids, notes=str(notes), meta=result.get("_meta"), instructions_sha256=sha256(told))
+               proposals=ids, notes=str(notes), meta=result.get("_meta"), instructions_sha256=canonical_sha256(told))
     print(f"{experiment}: {result['verdict']} | {result['bottleneck']} | proposals {ids or 'none'}")
 
 
@@ -451,15 +429,14 @@ def add_proposal(fields: dict[str, Any]) -> str:
 
 
 def adopt(args: argparse.Namespace) -> None:
-    path = RESULTS / args.run_id / "manifest.json"
-    if not path.is_file() or json.loads(path.read_text())["status"] != "complete":
+    run = manifest(args.run_id)
+    if not run or run["status"] != "complete":
         raise SystemExit(f"{args.run_id} is not a complete run under {RESULTS}")
-    manifest = json.loads(path.read_text())
     with locked():
-        experiment = add_proposal({"model_profile": manifest["scenario"].get("model_profile"),
-                                   "scenario": manifest["scenario"]["id"], "suite": manifest["suite"]["path"],
+        experiment = add_proposal({"model_profile": run["scenario"].get("model_profile"),
+                                   "scenario": run["scenario"]["id"], "suite": run["suite"]["path"],
                                    "target": args.target, "hypothesis": args.hypothesis, "by": "user"})
-        append(experiment, "done", run_id=args.run_id, validity=(manifest.get("validity") or {}).get("status"),
+        append(experiment, "done", run_id=args.run_id, validity=(run.get("validity") or {}).get("status"),
                frontier=verdict(args.run_id, args.target), adopted=True)
     print(experiment)
 
@@ -484,7 +461,8 @@ BRIEF = """# Kernel work {id}
 How to work:
 - Theory first (the `diagnosis` skill): confirm the gap against the floor and the profile before
   changing code; write what you find to the parent run's notes.
-- Work in a scratch copy or a git worktree, not in the main working tree. Land the change as a
+- Work in a scratch clone, not in the main working tree (not a git worktree: jobs cannot record
+  its source files). Land the change as a
   runtime patch under patches/ with a scenario layer (README, "Runtime patches"); commit only
   when the user asks.
 - When it works: `scripts/harness.py propose --parent {parent} --target {target} ...` for the
@@ -495,9 +473,8 @@ How to work:
 # The brief of a kernel-work item: in the parent run's notes folder.
 def brief(record: dict[str, Any]) -> Path:
     parent = record.get("parent")
-    manifest = RESULTS / (parent or "") / "manifest.json"
-    folder = (harness_agent.notes_folder(json.loads(manifest.read_text())) if parent and manifest.is_file()
-              else harness_agent.root_dir(harness_agent.NOTES | {"path": f"kernel-{record['id']}"}))
+    run = manifest(parent) if parent else None
+    folder = notes_folder(run) if run else root_dir(NOTES | {"path": f"kernel-{record['id']}"})
     path = folder / f"kernel-{record['id']}.md"
     if not path.is_file():
         folder.mkdir(parents=True, exist_ok=True)
@@ -506,18 +483,25 @@ def brief(record: dict[str, Any]) -> Path:
     return path
 
 
+# The experiment, if it is in this state; the caller holds the lock.
+def record_in(experiment: str, state: str) -> dict[str, Any]:
+    record = experiments().get(experiment)
+    if record is None or record["state"] != state:
+        raise SystemExit(f"{experiment} is not {state} ({record['state'] if record else 'unknown'})")
+    return record
+
+
 # Start, or resume, the interactive session of a kernel-work item; it replaces this process.
 def open_session(args: argparse.Namespace) -> None:
+    config = loop_config.settings()
+    agent, effort = args.agent or config["agent"], args.effort or config["effort"]
     with locked():
-        record = experiments().get(args.id)
-        if record is None or record["state"] != "kernel-work":
-            raise SystemExit(f"{args.id} is not kernel work ({record['state'] if record else 'unknown'})")
-        spec = harness_agent.AGENTS[args.agent]
-        resume = record.get("session") if record.get("agent") == args.agent else None
+        record = record_in(args.id, "kernel-work")
+        spec = harness_agent.AGENTS[agent]
+        resume = record.get("session") if record.get("agent") == agent else None
         session = resume or str(uuid.uuid4())
         path = brief(record)
-        append(args.id, "kernel-work", agent=args.agent, session=session, brief=str(path))
-    effort = args.effort or spec["effort"]
+        append(args.id, "kernel-work", agent=agent, session=session, brief=str(path))
     start = f"Read {path} and the files it names, then do the kernel work it describes, with me."
     if spec["cli"] == "claude":
         command = (["claude", "--resume", session] if resume else
@@ -532,30 +516,14 @@ def open_session(args: argparse.Namespace) -> None:
 
 def close(args: argparse.Namespace) -> None:
     with locked():
-        record = experiments().get(args.id)
-        if record is None or record["state"] != "kernel-work":
-            raise SystemExit(f"{args.id} is not kernel work ({record['state'] if record else 'unknown'})")
+        record_in(args.id, "kernel-work")
         append(args.id, "closed", close_reason=args.reason)
 
 
 def decide(args: argparse.Namespace) -> None:
     with locked():
-        record = experiments().get(args.id)
-        if record is None or record["state"] != "awaiting-approval":
-            raise SystemExit(f"{args.id} is not awaiting approval ({record['state'] if record else 'unknown'})")
+        record_in(args.id, "awaiting-approval")
         append(args.id, "approved" if args.command == "approve" else "rejected", decision_reason=args.reason)
-
-
-def tracked(path: Path) -> bool:
-    return subprocess.run(["git", "ls-files", "--error-unmatch", str(path)], cwd=ROOT, capture_output=True,
-                          check=False).returncode == 0
-
-
-# The layers the loop wrote that git does not track yet, with the state of their latest experiment.
-def uncommitted_layers(state: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    layers = {r["layer"]["id"]: r for r in state.values() if r.get("kind") == "layer" and isinstance(r.get("layer"), dict)}
-    return {name: r for name, r in layers.items()
-            if (scenario.SCENARIO_DIR / f"{name}.json").is_file() and not tracked(scenario.SCENARIO_DIR / f"{name}.json")}
 
 
 # The last loop runner: its start event, whether it still runs (same host, live pid), its end.
@@ -590,14 +558,14 @@ def loop(args: argparse.Namespace) -> None:
     with locked():
         first = analysed(experiments())
         append(LOOP, "loop-started", pid=os.getpid(), host=socket.gethostname(), settings=config,
-               analysed_before=first, instructions_sha256=sha256(instructions({})))
+               analysed_before=first, instructions_sha256=canonical_sha256(instructions({})))
     start, reason = time.time(), None
     try:
         while reason is None:
             config = loop_config.settings()
             print(f"[{now()}] tick", flush=True)
             try:
-                tick(True, True, config["agent"], config["effort"])
+                tick(True, True)
             except Exception as error:  # noqa: BLE001 - one failed tick must not end the loop
                 print(f"[{now()}] tick failed: {error!r}", flush=True)
             state = experiments()
@@ -642,32 +610,19 @@ def status(_: argparse.Namespace) -> None:
     print(f"Instructions: {path}" + ("" if path.is_file() and not told.startswith("(none") else " (none; write it to steer the agent)"))
     if loop_config.changed():
         print(f"Settings you changed: {json.dumps(loop_config.changed())} (harness.py config)")
-    groups = (("Awaiting your approval", ("awaiting-approval",)),
-              ("Kernel work for an interactive session (harness open ID)", ("kernel-work",)), ("Running", ACTIVE),
-              ("Queued", ("queued", "approved", "proposed")), ("Finished", ("done", "analyzed", "analysis-failed", "failed", "duplicate", "invalid", "rejected", "closed",
-                            "kernel-refused", "line-stopped")))
-    for title, states in groups:
-        rows = [r for r in state.values() if r["state"] in states]
+    groups = {"Awaiting your approval": ("awaiting-approval",), "Running": ACTIVE,
+              "Kernel work for an interactive session (harness open ID)": ("kernel-work",),
+              "Queued": ("queued", "approved", "proposed")}
+    listed = {s for states in groups.values() for s in states}
+    for title, states in [*groups.items(), ("Finished", None)]:
+        rows = [r for r in state.values() if (r["state"] in states if states else r["state"] not in listed)]
         if not rows:
             continue
         print(f"{title}:")
         for r in rows:
-            detail = {"awaiting-approval": r.get("reason"), "submitted": f"job {r.get('job')}",
-                      "done": f"{r.get('run_id')} ({r.get('validity')}; {r.get('frontier')})", "failed": (r["error"] if isinstance(r.get("error"), dict) else {}).get("type"),
-                      "duplicate": f"same as {r.get('run_id')}", "invalid": r.get("reason"),
-                      "analyzed": f"{r.get('verdict')}; {r.get('bottleneck')}; next {r.get('proposals') or 'stop'}",
-                      "analysis-failed": r.get("error"),
-                      "kernel-work": f"parent {r.get('parent') or 'none'}" + (f"; session {r['session']}" if r.get("session") else ""),
-                      "closed": r.get("close_reason"), "kernel-refused": r.get("reason"), "line-stopped": r.get("reason")}.get(r["state"], "")
+            detail = outcome(r)
             print(f"  {r['id']}  {r['state']:<17} {r['model_profile']} {r['scenario']} {r['suite']}"
                   f"{f'  [{detail}]' if detail else ''}\n        {r.get('hypothesis', '')}")
-    layers = uncommitted_layers(state)
-    if layers:
-        print("Layers the loop wrote to config/scenarios/, not committed:")
-        for name, r in layers.items():
-            advice = {"done": "its run completed: commit it", "analyzed": "its run completed: commit it",
-                      "failed": "its run failed: fix or delete it"}.get(r["state"], "")
-            print(f"  {name}.json  {r['id']} {r['state']}{f' - {advice}' if advice else ''}")
 
 
 def main() -> int:
@@ -679,26 +634,23 @@ def main() -> int:
     p.add_argument("--suite", required=True, help="suite path relative to the repository")
     p.add_argument("--nodes", type=int)
     p.add_argument("--parent", help="run id this experiment changes")
-    p.add_argument("--target", required=True, choices=("general", "agentic"),
+    p.add_argument("--target", required=True, choices=harness_agent.TARGETS,
                    help="what the experiment optimizes for; it sets the suite and the frontier it is judged on")
     p.add_argument("--hypothesis", required=True)
     p.add_argument("--kind", choices=harness_agent.KINDS, default="benchmark")
     p.add_argument("--layer", help="kind layer: a JSON settings layer; the driver writes it to config/scenarios/")
-    p.add_argument("--by", default="user", help="who proposed it: user or agent")
     p.add_argument("--instructions", help="for this line: what you want; its child proposals inherit it")
     p.set_defaults(func=propose)
     d = sub.add_parser("adopt")
     d.add_argument("run_id")
-    d.add_argument("--target", required=True, choices=("general", "agentic"))
+    d.add_argument("--target", required=True, choices=harness_agent.TARGETS)
     d.add_argument("--hypothesis", required=True)
     d.set_defaults(func=adopt)
     t = sub.add_parser("tick")
     t.add_argument("--submit", action="store_true", help="submit; without it, print the commands only")
     t.add_argument("--analyze", action="store_true", help="run the analysis agent on finished runs")
-    agents = {"choices": list(harness_agent.AGENTS), "help": "the analysis agent (default: setting agent)"}
-    t.add_argument("--agent", **agents)
-    t.add_argument("--effort", help="the agent's thinking effort (default: the agent's own)")
-    t.set_defaults(func=lambda a: tick(a.submit, a.analyze, a.agent, a.effort))
+    t.set_defaults(func=lambda a: tick(a.submit, a.analyze))
+    agents = {"choices": list(harness_agent.AGENTS), "help": "the agent (default: setting agent)"}
     a = sub.add_parser("analyze")
     a.add_argument("id")
     a.add_argument("--agent", **agents)

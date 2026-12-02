@@ -63,8 +63,7 @@ The `-c64`, `-c128` and `-c1024` variants of the Pareto sweeps add higher concur
 - The `diagnosis` skill (`.agents/skills/diagnosis/SKILL.md`): the bottleneck classes, the signals that separate them, the changes to try in order, a diagnosis order, speed-of-light floors and benchmark pitfalls, with sources.
 
 ## Agent notes
-- Write what you learn from a run to its notes folder, not to the scratchpad: `$NOTES_ROOT/<notes.path>`, or `notes/<notes.path>` in this repository when `NOTES_ROOT` is unset (`notes.path` in the run's `manifest.json` is the run id).
-- One `NOTES.md` per run, with timestamped entries: question and parent run, what you looked at (with paths), analysis (bottleneck and numbers against the peaks), verdict, next run. `notes/README.md` has the details.
+Write what you learn from a run to its `NOTES.md`, not to the scratchpad: where it lives and what goes in it are in `notes/README.md`.
 
 ## References
 - https://vllm.ai/

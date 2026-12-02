@@ -22,7 +22,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import os
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -53,10 +52,6 @@ def parse_row(row: dict[str, str], point: dict[str, Any], line: int) -> None:
     point["driver"] = DRIVER
     # One capture; aggregates over hundreds of prompts do not need passes.
     point["passes"] = 1
-
-
-def raw_root() -> Path:
-    return Path(os.path.expandvars(os.getenv(RAW["root_env"]) or RAW["default_root"]))
 
 
 def expert_count(model: Path) -> int:

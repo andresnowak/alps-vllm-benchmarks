@@ -190,48 +190,11 @@ own the common CUDA and ROCm NUMA maps, CUDA's 0.88 memory budget, and
 resolver then validates platform and topology constraints and emits the exact vLLM YAML plus
 `scenario.env`.
 
-| Scenario | Change | Constraints or notes |
-|---|---|---|
-| `baseline` (default) | `allgather_reducescatter` | TP=2; CUDA GPU memory 0.88; BF16 KV cache; external KV and prefix caching off; async scheduling on |
-| `uccl-ll` | `deepep_low_latency` | UCCL-EP over CXI; CUDA pins `deep_gemm`, GPU memory 0.90; 256-token step budget (small LL buffers) |
-| `uccl-ll-tp4` | `uccl-ll` with TP4 x DP4 (EP16) and 64 sequences per engine | Four engines hold the decode suite's 256 requests; control for `uccl-ll-tp4-dbo` |
-| `uccl-ll-tp4-dbo` | `uccl-ll-tp4` with dual batch overlap on decode | Splits decode steps above 16 tokens (c128 and up) into two micro-batches so one's LL all-to-all overlaps the other's compute |
-| `uccl-ht` | `deepep_high_throughput` | UCCL-EP over CXI; CUDA pins `deep_gemm`, while ROCm retains its platform backend selection |
-| `uccl-ht-4096` | `uccl-ht` with a 4096-token step | Fewer prefill steps per long prompt; each HT step pays a large fixed cost |
-| `uccl-ht-4096-dbo` | `uccl-ht-4096` with dual batch overlap | Splits each step into two micro-batches so one's HT all-to-all overlaps the other's compute |
-| `uccl-ht-8192` | `uccl-ht` with an 8192-token step | An 8K prompt is one prefill step instead of four |
-| `uccl-ht-8192-dbo` | `uccl-ht-8192` with dual batch overlap | As `uccl-ht-4096-dbo`, with twice the tokens per micro-batch |
-| `uccl-ht-tp4-pp2` | `uccl-ht` with TP4 x PP2 x DP2 (EP8) and an 8192-token step | Each replica spans two nodes, one pipeline stage per node, so a long prompt's chunks overlap across stages as in TP4 x PP4, while the MoE all-to-all spans both replicas (EP8, HT); compare with `uccl-ht-8192` |
-| `moe-deep-gemm` | `deep_gemm` expert kernels | CUDA-only; composable with baseline or low-latency all-to-all |
-| `mooncake-cpu` | `MooncakeStoreConnector` | Embedded 8 GB CPU segment per rank and prefix caching |
-| `eplb` | Expert load balancing | 32 redundant experts with the Gloo communicator |
-| `offload-uva` | UVA weight offload | 16 GiB per GPU |
-| `offload-prefetch` | Async layer-group offload | Two of every eight layers offloaded; one layer prefetched |
-| `speculative-mtp` | MTP speculative decoding | Three speculative tokens |
-| `decode-mtp-tokens` | PD decode budget for MTP | With `+speculative-mtp`: decode `max-num-batched-tokens` 64 instead of 16, so each of its 16 requests can verify 3 draft tokens per step |
-| `mtp-draft-safetensors` | MTP draft from the safetensors loader | With `+speculative-mtp` and PP > 1: only the last stage loads the draft, and the Run:ai streamer starts a collective over all ranks, so that stage waited until the store timeout |
-| `prefix-caching` | Local GPU prefix cache | No external KV connector |
-| `tp1-pp4`, `tp1-pp8`, `tp1-pp16`, `tp1-pp32` | One TP1 engine split into 4, 8, 16 or 32 pipeline stages | One stage per GPU over 1, 2, 4 or 8 nodes: no TP all-reduce and no expert all-to-all, only the pipeline hand-offs |
-| `tp4-pp8` | One TP4 x PP8 engine over 8 nodes | One stage per node; TP4 and EP4 inside each node, so the MoE all-to-all stays on NVLink |
-| `min-nodes-1` | Node minimum of 1 | Lowers the baseline's (and a model profile's) 4-node minimum, for layouts that need fewer nodes |
-| `fp8-mlp` | Online block-FP8 MLPs | 128x128 block FP8 for the routed experts, shared experts and dense MLPs of a BF16 checkpoint (`--quantization online`) |
-| `moe-triton` | Triton MoE kernels | For checkpoints where DeepGEMM is not wanted, after a layer that selects it |
-| `uccl-cfg-chonk-n2048`, `uccl-cfg-megachonk-n1024` | Tuned UCCL-EP high-throughput configs | After `uccl-ht`: dispatch and combine configs for Chonk at EP16 and Megachonk at EP32, 2,048 or 1,024 tokens per rank per call; Megachonk's combine keeps `rdma_buffer` 512, as 1024 overflows the 1 GiB DeepEP buffer at EP32 (`CXI CQ error: NO_SPACE`) |
-| `seqs-64` | 64 sequences per engine | Instead of 16, as in the Megachonk EP32 prefill study |
-| `gpu-mem-80` | GPU memory share 0.80 | Leaves room for the DeepGEMM grouped-GEMM warmup, which memory profiling does not reserve (DeepEP high-throughput, DBO, 4,096-token steps) |
-| `deepep-buffer-2048` | 2,048 MB DeepEP buffer | `VLLM_DEEPEP_BUFFER_SIZE_MB` 2048 instead of 1024, about 2 GiB more per GPU |
-| `fi-log-cxi-warn` | libfabric CXI warnings | Debug: `FI_LOG_LEVEL=warn`, `FI_LOG_PROV=cxi` in the worker script |
-| `agentic-prefill` | Agentic-prefill server settings | 128K context, local prefix cache, 16,384-token steps, at most 8,192 tokens of one request per step; for `benchmarks/poisson-agentic.tsv` |
-| `loader-conc-1`, `loader-gpu` | RunAI streamer settings for online FP8 | One read stream instead of 4; or distributed mode, which streams to the GPUs and quantizes there |
-| `dual-batch-overlap` | Dual batch overlap | Overlaps communication and computation |
-| `disaggregated-pd` | Mooncake prefill/decode split | Four prefill (HT) plus four decode (LL) nodes, both `deep_gemm`; CUDA only; composable only with layers that set nothing but `server`, `environment`, `features` and `role_server` (for example `+prefix-caching`); the first three apply to both roles, `role_server` (`{"decode": {...}}`) to one |
-| `disaggregated-pd-prefill-no-async` | `disaggregated-pd` with async scheduling off on prefill | With async scheduling, the prefill engine marks KV ready to send one (eager HT) step late; decode keeps async scheduling |
-| `disaggregated-pd-prefill-dbo` | `disaggregated-pd` with dual batch overlap on prefill | Splits prefill steps above 512 tokens into two micro-batches, so one's HT all-to-all overlaps the other's compute; decode (at most 16 tokens per step) unchanged |
-| `disaggregated-pd-prefill-4096` | `disaggregated-pd` with a 4096-token prefill step and 32 decode sequences | Doubles the prefill `max-num-batched-tokens` from 2048, and decode `max-num-seqs` (and its equal batch budget) from 16 to 32 per engine |
-| `disaggregated-pd-decode-tp4-pp2` | `disaggregated-pd` with decode TP4 x PP2 x DP2 (EP8) | Each decode replica spans two nodes, one pipeline stage per node; the role uses `--nnodes`/`--node-rank` with the mp backend; prefill unchanged |
-| `disaggregated-pd-tp4-pp4` | Mooncake prefill/decode split, each role one TP4 x PP4 instance | Four prefill plus four decode nodes, one pipeline stage per node and EP4 inside the node, as `baseline-tp4-pp4`; vLLM's default all-to-all; decode keeps 16 sequences |
-| `production` | External production vLLM parity | Exactly four CUDA nodes, TP=4/DCP=4, 1M context, FP8 KV cache, 32 sequences, 4096-token scheduler cap, and one MTP token |
-| `million-context` | Experimental vLLM 0.30 capacity reproducer | Exactly four CUDA nodes, TP=4, FP8 KV cache, native CPU KV offload; currently fails startup without DCP |
+Each layer's `description` says what it changes and why, with the jobs behind it. List them:
+
+```bash
+for f in config/scenarios/*.json; do echo "$(basename "$f" .json): $(jq -r .description "$f")"; done
+```
 
 `production` tracks the active vLLM parameters in `glm-5-3-fp8_tp_dp.yaml`: FlashMLA sparse
 attention, DCP=4 with `ag_rs`, custom all-reduce enabled, MTP=1, and EPLB and Mooncake disabled.
@@ -496,7 +459,8 @@ Four optional suite columns change how a random-token point sends its requests:
   so requests that start together do not all end together.
 - `random_prefix_len`: the same random prefix of this many tokens goes before every prompt of the
   point (`--random-prefix-len`). With prefix caching on, it becomes a shared cached prefix, and
-  `input_len` is then the new part only.
+  `input_len` is then the new part only. vllm bench draws the prefix after the prompt lengths from
+  one seeded generator, so two points share a prefix only when they have the same prompt count.
 
 `benchmarks/poisson-mixed.tsv` sends 8k prompts (±75%) with 256 tokens out at 0.5 to 3 requests
 per second. `benchmarks/poisson-agentic.tsv` sends a 100K shared prefix plus 7.5K to 12.5K new
@@ -649,7 +613,7 @@ token; decode points ask for 256 at temperature 0, so the output tokens give the
 `scripts/harness.py` runs an optimization loop over these benchmarks. Plain code drives it: an
 append-only ledger (`harness/ledger.jsonl`) and short, stateless ticks that check, submit and
 collect runs. An agent (`claude -p` or `pi -p`, read only) analyses each finished run, writes its
-notes and proposes at most two next runs. The loop runs up to 24 nodes on its own; a larger job
+notes and proposes next runs. The loop runs jobs on its own up to a node budget; a larger job
 waits for your approval, and kernel work goes to an interactive session. You steer the agent in
 `harness/instructions.md`; the loop's numbers are settings (`harness.py config`). Design:
 [docs/harness.md](docs/harness.md).

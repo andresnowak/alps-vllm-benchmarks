@@ -34,7 +34,7 @@ DEFAULTS: dict[str, tuple[Any, str]] = {
     "max_proposals": (2, "proposals per analysis"),
     "kernel_min_gap": (1.5, "an agent's kernel proposal needs a part at least this far above its floor"),
     "agent": ("opus-5.5", "the analysis agent (harness_agent.AGENTS)"),
-    "effort": (None, "the agent's thinking effort; null: the agent's own"),
+    "effort": ("medium", "the agent's thinking effort"),
     "max_analyses": (16, "harness.py loop stops after this many new analyses"),
     "max_hours": (24.0, "... or after this many hours"),
     "interval_s": (600, "seconds between the loop's ticks"),
@@ -45,9 +45,7 @@ def valid(key: str, value: Any) -> Any:
     if key not in DEFAULTS:
         raise ValueError(f"unknown setting {key!r}; settings: {', '.join(DEFAULTS)}")
     default = DEFAULTS[key][0]
-    if default is None:
-        ok = value is None or isinstance(value, str)
-    elif isinstance(default, float):
+    if isinstance(default, float):
         ok = isinstance(value, (int, float)) and not isinstance(value, bool)
     else:
         ok = type(value) is type(default)
@@ -65,10 +63,6 @@ def changed() -> dict[str, Any]:
 
 def settings() -> dict[str, Any]:
     return {key: default for key, (default, _) in DEFAULTS.items()} | changed()
-
-
-def get(key: str) -> Any:
-    return settings()[key]
 
 
 # Save settings; a value equal to its default is dropped from the file.

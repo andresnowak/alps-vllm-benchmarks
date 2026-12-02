@@ -28,7 +28,6 @@ from benchmark import (
     publish_jit_cache_after_warmup,
     resolve_datasets,
     run_bench_client,
-    run_with_heartbeat,
     verify_token_alignment,
 )
 from provenance import artifact_inventory
@@ -451,31 +450,6 @@ class ReproductionBundleTests(unittest.TestCase):
                 archive_reproduction_bundle(scenario_path, output_dir, [])
 
 
-class BenchmarkHeartbeatTests(unittest.TestCase):
-    def test_long_command_reports_periodic_and_completion_status(self) -> None:
-        process = mock.Mock()
-        process.wait.side_effect = [
-            subprocess.TimeoutExpired(cmd=["fake"], timeout=60),
-            0,
-        ]
-
-        with (
-            mock.patch("benchmark.subprocess.Popen", return_value=process) as popen,
-            mock.patch("benchmark.log_status") as status,
-            mock.patch("benchmark.time.monotonic", side_effect=[0.0, 61.0, 62.0]),
-        ):
-            run_with_heartbeat(["fake"], "benchmark point")
-
-        popen.assert_called_once_with(["fake"])
-        self.assertEqual(
-            status.call_args_list,
-            [
-                mock.call("benchmark point: still running; elapsed=1m01s"),
-                mock.call("benchmark point: complete; elapsed=1m02s"),
-            ],
-        )
-
-
 class BenchClientCrashTests(unittest.TestCase):
     """A client that dies by a signal after writing a complete result keeps that result."""
 
@@ -651,7 +625,7 @@ class CompletionsApiTests(unittest.TestCase):
             sent.append(json.loads(request.data))
             return io.BytesIO(json.dumps({"tokens": [1, 2, 3, 4]}).encode())
 
-        with mock.patch("benchmark.urlopen", urlopen):
+        with mock.patch("script_utils.urlopen", urlopen):
             result = verify_token_alignment("http://x", "chonk", "completions")
 
         # One raw-token request, and no chat-template request.

@@ -55,22 +55,26 @@ def endpoints(base_url: str) -> dict[str, str]:
     return {"server": base_url}
 
 
-# Sum every engine's series of the histograms and counters above; None if unreachable.
-def scrape(url: str) -> dict[str, Any] | None:
+# The /metrics series of one server as (name, labels, value); None if unreachable.
+def series(url: str) -> list[tuple[str, str, float]] | None:
     try:
         with urlopen(f"{url.rstrip('/')}/metrics", timeout=10) as response:
             text = response.read().decode()
     except (OSError, ValueError):
         return None
+    return [(m[1], m[2] or "", float(m[3])) for m in filter(None, map(_LINE.match, text.splitlines()))]
+
+
+# Sum every engine's series of the histograms and counters above; None if unreachable.
+def scrape(url: str) -> dict[str, Any] | None:
+    found = series(url)
+    if found is None:
+        return None
     histograms = {key: {"sum": 0.0, "count": 0.0, "buckets": {}} for key in HISTOGRAMS | TOKEN_HISTOGRAMS}
     counters = {key: 0.0 for key in COUNTERS}
     names = {name: key for key, name in (HISTOGRAMS | TOKEN_HISTOGRAMS).items()}
     counter_names = {name: key for key, name in COUNTERS.items()}
-    for line in text.splitlines():
-        match = _LINE.match(line)
-        if not match:
-            continue
-        name, labels, value = match[1], match[2] or "", float(match[3])
+    for name, labels, value in found:
         for suffix in ("_sum", "_count", "_bucket"):
             base = name.removesuffix(suffix)
             if base != name and base in names:
@@ -92,15 +96,12 @@ def scrape(url: str) -> dict[str, Any] | None:
 
 # The gauges of one server now; None if unreachable.
 def gauges(url: str) -> dict[str, Any] | None:
-    try:
-        with urlopen(f"{url.rstrip('/')}/metrics", timeout=10) as response:
-            text = response.read().decode()
-    except (OSError, ValueError):
+    found = series(url)
+    if found is None:
         return None
     values: dict[str, Any] = {key: 0.0 for key in GAUGES} | {"kv_usage": 0.0, "waiting_by_reason": {}}
     names = {name: key for key, name in GAUGES.items()}
-    for match in filter(None, map(_LINE.match, text.splitlines())):
-        name, labels, value = match[1], match[2] or "", float(match[3])
+    for name, labels, value in found:
         if name in names:
             values[names[name]] += value
         elif name == KV_USAGE:
@@ -173,30 +174,21 @@ def _quantile(buckets: dict[float, float], count: float, q: float) -> float | No
     return low
 
 
-# What one invocation's requests saw: mean and estimated p50/p90/p99 in ms per histogram, and
-# counter increases. The percentiles come from vLLM's buckets, so they are approximate.
+# What one invocation's requests saw: mean and estimated p50/p90/p99 per histogram (ms for times,
+# tokens per step for step_tokens), and counter increases. The percentiles come from vLLM's
+# buckets, so they are approximate.
 def difference(before: dict[str, Any] | None, after: dict[str, Any] | None) -> dict[str, Any] | None:
     if before is None or after is None:
         return None
     result: dict[str, Any] = {}
-    for key in HISTOGRAMS:
+    for key in HISTOGRAMS | TOKEN_HISTOGRAMS:
         a, b = before["histograms"][key], after["histograms"][key]
         count = b["count"] - a["count"]
         buckets = {bound: b["buckets"][bound] - a["buckets"].get(bound, 0.0) for bound in b["buckets"]}
-        result[key] = {
-            "requests": count,
-            "mean_ms": (b["sum"] - a["sum"]) / count * 1000 if count > 0 else None,
-            **{
-                f"p{p}_ms": (lambda v: None if v is None else v * 1000)(_quantile(buckets, count, p / 100))
-                for p in (50, 90, 99)
-            },
-        }
-    for key in TOKEN_HISTOGRAMS:
-        a, b = before["histograms"][key], after["histograms"][key]
-        count = b["count"] - a["count"]
-        buckets = {bound: b["buckets"][bound] - a["buckets"].get(bound, 0.0) for bound in b["buckets"]}
-        result[key] = {"steps": count, "mean": (b["sum"] - a["sum"]) / count if count > 0 else None,
-                       **{f"p{p}": _quantile(buckets, count, p / 100) for p in (50, 90, 99)}}
+        scale, unit, counted = (1000, "_ms", "requests") if key in HISTOGRAMS else (1, "", "steps")
+        quantiles = {p: _quantile(buckets, count, p / 100) for p in (50, 90, 99)}
+        result[key] = {counted: count, f"mean{unit}": (b["sum"] - a["sum"]) / count * scale if count > 0 else None,
+                       **{f"p{p}{unit}": None if v is None else v * scale for p, v in quantiles.items()}}
     result["counters"] = {key: after["counters"][key] - before["counters"][key] for key in COUNTERS}
     return result
 

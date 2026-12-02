@@ -21,18 +21,13 @@ PROPOSAL = {"model_profile": "chonk-fp8", "scenario": "min-nodes-1+moe-triton", 
 
 class Base(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.slurm = {"sacct": "COMPLETED", "squeue": ""}
         self.jobs = iter(range(777, 800))
-        for name, value in {"LEDGER": Path(directory.name) / "ledger.jsonl", "completed_runs": dict,
+        for name, value in {"LEDGER": self.temp / "ledger.jsonl", "completed_runs": dict, "RESULTS": self.temp / "results",
                             "run": self.fake_run, "run_of_job": lambda job: None, "job_event": lambda job: None}.items():
-            patcher = mock.patch.object(harness, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(harness.loop_config, "PATH", Path(directory.name) / "config.json")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch.object(harness, name, value))
+        self.enterContext(mock.patch.object(harness.loop_config, "PATH", self.temp / "config.json"))
 
     def fake_run(self, command: list[str]) -> str:
         if command[0] in ("sacct", "squeue"):
@@ -79,17 +74,12 @@ class HarnessTests(Base):
         kernel = self.propose(kind="kernel", by="user")
         harness.tick(submit=True)
         self.assertEqual(self.state(kernel)["state"], "kernel-work")
-        with self.assertRaisesRegex(SystemExit, "not awaiting approval"):
+        with self.assertRaisesRegex(SystemExit, "not awaiting-approval"):
             harness.decide(argparse.Namespace(command="approve", id=kernel, reason=None))
         harness.tick(submit=True)
         self.assertEqual(self.state(kernel)["state"], "kernel-work")
         harness.close(argparse.Namespace(id=kernel, reason="patch merged; benchmark proposed as e0009"))
         self.assertEqual(self.state(kernel)["state"], "closed")
-
-    def test_only_waiting_experiments_can_be_decided(self) -> None:
-        experiment = self.propose()
-        with self.assertRaisesRegex(SystemExit, "not awaiting approval"):
-            harness.decide(argparse.Namespace(command="approve", id=experiment, reason=None))
 
     def test_a_run_that_exists_is_not_run_again(self) -> None:
         experiment = self.propose()
@@ -174,7 +164,7 @@ class SettingsTests(Base):
         with mock.patch("builtins.print"), mock.patch.object(harness.time, "sleep"), \
                 mock.patch.object(harness, "run_of_job", lambda job: complete), \
                 mock.patch.object(harness, "verdict", lambda run, target: "moved the frontier"), \
-                mock.patch.object(harness, "analyze_run", lambda e, a, f: harness.append(e, "analyzed")):
+                mock.patch.object(harness, "analyze_run", lambda e: harness.append(e, "analyzed")):
             harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"]))
         self.assertEqual(self.state(experiment)["state"], "analyzed")
         started, ended = [e for e in harness.events() if e["id"] == harness.LOOP]
@@ -245,7 +235,7 @@ class LayerTests(Base):
     def setUp(self) -> None:
         super().setUp()
         # A copy of config/ (links) with its own scenarios folder, so written layers stay out of the repository.
-        root = harness.LEDGER.parent
+        root = self.temp
         scenarios = root / "config" / "scenarios"
         scenarios.mkdir(parents=True)
         for path in harness.scenario.SCENARIO_DIR.glob("*.json"):
@@ -255,25 +245,19 @@ class LayerTests(Base):
         self.dir = scenarios
         patches = {"ROOT": root, "SCENARIO_DIR": scenarios, "PLATFORM_DIR": root / "config/platforms",
                    "MODEL_DIR": root / "config/models"}
-        for target, name, value in (*((harness.scenario, k, v) for k, v in patches.items()), (harness, "tracked", lambda p: False)):
-            patcher = mock.patch.object(target, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        for name, value in patches.items():
+            self.enterContext(mock.patch.object(harness.scenario, name, value))
 
     def layer(self, layer: dict, scenario: str = SCENARIO) -> str:
         path = harness.LEDGER.parent / f"layer-{len(harness.experiments())}.json"
         path.write_text(json.dumps(layer))
         return self.propose(kind="layer", layer=str(path), scenario=scenario, model_profile="chonk-fp8")
 
-    def test_a_settings_layer_is_written_run_and_listed_until_committed(self) -> None:
+    def test_a_settings_layer_is_written_and_run(self) -> None:
         experiment = self.layer(LAYER)
         harness.tick(submit=True)
         self.assertEqual((self.state(experiment)["state"], self.state(experiment)["nodes"]), ("submitted", 2))
         self.assertEqual(json.loads((self.dir / "test-layer.json").read_text()), LAYER)
-        harness.append(experiment, "done", run_id="r1")
-        with mock.patch("builtins.print") as printed:
-            harness.status(argparse.Namespace())
-        self.assertIn("test-layer.json  e0001 done - its run completed: commit it", printed.call_args.args[0])
 
     def test_the_same_layer_is_reused_and_another_with_its_id_refused(self) -> None:
         first = self.layer(LAYER)

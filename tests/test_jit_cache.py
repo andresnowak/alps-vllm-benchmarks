@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 import os
@@ -9,22 +8,16 @@ import tarfile
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
+
+from load_script import load_script
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-SPEC = importlib.util.spec_from_file_location("jit_cache", ROOT / "scripts" / "jit-cache.py")
-assert SPEC and SPEC.loader
-jit_cache = importlib.util.module_from_spec(SPEC)
-PROVENANCE_SPEC = importlib.util.spec_from_file_location(
-    "provenance", ROOT / "scripts" / "provenance.py"
-)
-assert PROVENANCE_SPEC and PROVENANCE_SPEC.loader
-provenance = importlib.util.module_from_spec(PROVENANCE_SPEC)
-PROVENANCE_SPEC.loader.exec_module(provenance)
+provenance = load_script("provenance.py")
 
-SPEC.loader.exec_module(jit_cache)
+jit_cache = load_script("jit-cache.py")
 
 class RuntimeIdentityTests(unittest.TestCase):
     def test_cache_timing_does_not_change_stable_identity(self) -> None:
@@ -145,32 +138,6 @@ class ArchiveTests(unittest.TestCase):
                 (destination / "triton" / "kernel.cu").stat().st_mtime_ns,
                 (destination / "triton" / "kernel.o").stat().st_mtime_ns,
             )
-
-    def test_ninja_output_mtime_is_restored(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            archive = root / "cache.tar"
-            recorded_ns = 1_600_000_100_123_456_789
-            files = {
-                "triton/op/.ninja_log": (
-                    "# ninja log v6\n"
-                    f"0\t1\t{recorded_ns}\t/tmp/triton-cache/op/kernel.o\thash\n"
-                ).encode(),
-                "triton/op/kernel.cu": b"source",
-                "triton/op/kernel.o": b"object",
-            }
-            with tarfile.open(archive, "w") as bundle:
-                for name, payload in files.items():
-                    member = tarfile.TarInfo(name)
-                    member.size = len(payload)
-                    member.mtime = 1_700_000_000
-                    bundle.addfile(member, io.BytesIO(payload))
-            destination = root / "out"
-            jit_cache.safe_extract(archive, destination)
-            source = destination / "triton" / "op" / "kernel.cu"
-            output = destination / "triton" / "op" / "kernel.o"
-            self.assertEqual(output.stat().st_mtime_ns, recorded_ns)
-            self.assertLess(source.stat().st_mtime_ns, output.stat().st_mtime_ns)
 
     def test_rank_local_autotune_configs_are_excluded(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

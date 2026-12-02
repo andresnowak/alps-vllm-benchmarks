@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -10,12 +9,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from load_script import load_script
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-SPEC = importlib.util.spec_from_file_location("runtime_patches", ROOT / "scripts" / "runtime-patches.py")
-assert SPEC and SPEC.loader
-runtime_patches = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(runtime_patches)
+runtime_patches = load_script("runtime-patches.py")
 
 ORIGINAL = "def answer():\n    return 41\n"
 PATCHED = "def answer():\n    return 42\n"

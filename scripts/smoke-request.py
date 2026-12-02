@@ -4,43 +4,25 @@ import json
 import urllib.request
 from pathlib import Path
 
-from script_utils import MODEL_APIS, atomic_json
+from script_utils import MODEL_APIS, atomic_json, tokenize
 
 
 
-def build_repeated_prompt(
-    target_tokens: int,
-    token_count,
-    unit: str = "x ",
-) -> tuple[str, int]:
+# The most repetitions of `unit` whose token count stays at or below the target, and that count.
+def build_repeated_prompt(target_tokens: int, token_count, unit: str = "x ") -> tuple[str, int]:
     if target_tokens < 1:
         raise ValueError("target_tokens must be positive")
-
-    low = 0
-    high = target_tokens
-    while token_count(unit * high) < target_tokens:
-        low = high
-        high *= 2
-
+    low, high = 0, target_tokens
+    while token_count(unit * high) <= target_tokens:
+        low, high = high, high * 2
     while low + 1 < high:
         middle = (low + high) // 2
         if token_count(unit * middle) <= target_tokens:
             low = middle
         else:
             high = middle
+    return unit * low, token_count(unit * low)
 
-    candidates = ((low, token_count(unit * low)), (high, token_count(unit * high)))
-    repetitions, observed_tokens = min(
-        candidates,
-        key=lambda candidate: (
-            abs(candidate[1] - target_tokens),
-            candidate[1] > target_tokens,
-        ),
-    )
-    if observed_tokens > target_tokens:
-        repetitions = low
-        observed_tokens = token_count(unit * repetitions)
-    return unit * repetitions, observed_tokens
 
 # Send one deterministic chat request and persist the response.
 def main() -> None:
@@ -62,34 +44,11 @@ def main() -> None:
     content = "In one sentence, explain expert parallelism."
     effective_input_tokens = None
     if args.input_tokens is not None:
-        tokenize_url = f"{args.base_url.rstrip('/')}/tokenize"
-
         def chat_token_count(candidate: str) -> int:
-            tokenize_payload = json.dumps(
-                {"model": args.model, "prompt": candidate}
-                if completions
-                else {
-                    "model": args.model,
-                    "messages": [{"role": "user", "content": candidate}],
-                    "add_generation_prompt": True,
-                    "add_special_tokens": False,
-                }
-            ).encode()
-            tokenize_request = urllib.request.Request(
-                tokenize_url,
-                data=tokenize_payload,
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(tokenize_request, timeout=300) as response:
-                tokenized = json.load(response)
-            tokens = tokenized.get("tokens")
-            if not isinstance(tokens, list) or not all(
-                isinstance(token, int) for token in tokens
-            ):
-                raise RuntimeError(
-                    f"Unexpected tokenize response from {tokenize_url}: {tokenized}"
-                )
-            return len(tokens)
+            payload = ({"prompt": candidate} if completions else
+                       {"messages": [{"role": "user", "content": candidate}], "add_generation_prompt": True,
+                        "add_special_tokens": False})
+            return tokenize(args.base_url, {"model": args.model, **payload}, timeout=300)
 
         content, effective_input_tokens = build_repeated_prompt(
             args.input_tokens,

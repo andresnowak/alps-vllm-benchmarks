@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import importlib.util
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-SPEC = importlib.util.spec_from_file_location(
-    "submit_serve",
-    ROOT / "scripts" / "submit-serve.py",
-)
-assert SPEC is not None and SPEC.loader is not None
-submit_serve = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(submit_serve)
+
+from load_script import load_script
+
+submit_serve = load_script("submit-serve.py")
 
 
 class SubmissionCommandTests(unittest.TestCase):

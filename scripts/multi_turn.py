@@ -149,27 +149,15 @@ def load_result(result_file: Path, point: dict[str, Any]) -> tuple[dict[str, Any
     duration = (end - start) / 1000
     total_input = sum(request["input_num_tokens"] for request in stats)
     total_output = sum(request["output_num_tokens"] for request in stats)
+    # Only what the run record keeps: the summary measures (benchmark.BENCHER_MEASURES) and the
+    # validity inputs. The raw file holds the rest.
     result: dict[str, Any] = {
-        "completed": len(stats),
-        "failed": 0,
-        "duration": duration,
-        "total_input_tokens": total_input,
-        "total_output_tokens": total_output,
-        "request_throughput": len(stats) / duration,
-        "output_throughput": total_output / duration,
+        "completed": len(stats), "failed": 0, "duration": duration,
+        "request_throughput": len(stats) / duration, "output_throughput": total_output / duration,
         "total_token_throughput": (total_input + total_output) / duration,
-        "mean_input_tokens": total_input / len(stats),
-        # The tool's own estimate from the conversation history, not the server's count.
-        "mean_approx_cached_percent": statistics.fmean(
-            request["approx_cached_percent"] for request in stats
-        ),
     }
-    for metric, field in (("ttft", "ttft_ms"), ("tpot", "tpot_ms"), ("e2el", "latency_ms")):
+    for metric, field in (("ttft", "ttft_ms"), ("tpot", "tpot_ms")):
         values = [float(request[field]) for request in stats]
-        cuts = statistics.quantiles(values, n=100, method="inclusive")
         result[f"mean_{metric}_ms"] = statistics.fmean(values)
-        result[f"std_{metric}_ms"] = statistics.pstdev(values)
-        result[f"median_{metric}_ms"] = statistics.median(values)
-        for percentile in (50, 90, 95, 99):
-            result[f"p{percentile}_{metric}_ms"] = cuts[percentile - 1]
+        result[f"p99_{metric}_ms"] = statistics.quantiles(values, n=100, method="inclusive")[98]
     return result, total_input

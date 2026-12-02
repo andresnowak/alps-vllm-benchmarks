@@ -79,15 +79,13 @@ def replay_point(point: dict[str, Any]) -> dict[str, Any]:
 
 
 # POST one profiler call to every engine API server at once (the PD proxy does not forward it).
-def post(urls: dict[str, str], path: str) -> dict[str, Any]:
-    def call(url: str) -> dict[str, Any]:
-        started = time.monotonic()
+def post(urls: dict[str, str], path: str) -> dict[str, int | str]:
+    def call(url: str) -> int | str:
         try:
             with urlopen(Request(f"{url}/{path}", data=b"", method="POST"), timeout=120) as response:
-                status: int | str = response.status
+                return response.status
         except OSError as error:
-            status = f"error: {error}"
-        return {"status": status, "seconds": round(time.monotonic() - started, 3)}
+            return f"error: {error}"
 
     with ThreadPoolExecutor(len(urls)) as pool:
         futures = {role: pool.submit(call, url) for role, url in urls.items()}
@@ -106,7 +104,6 @@ def window(urls: dict[str, str], profiler: str, record: dict[str, Any]) -> threa
                 record["error"] = f"no running requests within {LOAD_TIMEOUT} s"
                 return
             time.sleep(0.25)
-        record["load_seen_after_seconds"] = round(time.monotonic() - started, 2)
         time.sleep(DELAY)
         record["start"] = post(urls, "start_profile")
         if profiler == "nsys":

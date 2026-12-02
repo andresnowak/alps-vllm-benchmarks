@@ -1,33 +1,10 @@
 #!/usr/bin/env -S uv run --no-project --python 3.12 -- python
-"""Where a run stands on the Pareto frontier: what is possible, and whether the run moved it.
+"""Where a run stands on the Pareto frontier of its model and request shape, and whether it moved it.
 
-A frontier belongs to a model and a request shape. The shape is everything about a point except
-its load: client, dataset, prompt and output lengths and their spread, prefixes, and the arrival
-mode (closed loop or Poisson). So points of different suite files share a curve when they ask for
-the same requests, and a suite that changed how it measures (fixed to spread lengths) starts a new
-one. Weights (BF16, FP8) are a setup choice, so a model's profiles share a frontier.
-
-Each point is one candidate, kept only within the serving targets (settings ttft_target_ms,
-tpot_target_ms; by default TTFT < 1 s, mean TPOT < 50 ms and P99 ITL < 50 ms). P99 ITL comes from the raw vllm bench results; P99 TPOT, a per-request
-average that hides ITL spikes, stands in only where a client reports no ITL (run 5504917 conc-c16:
-P99 TPOT 26 ms, P99 ITL 102 ms). The axes: tok/s per user (1000 / mean TPOT) and output tok/s per
-GPU (all GPUs of the deployment), both higher is better.
-
-A target (general, agentic) is judged on the shapes of its suites (setting target_suites). A run with
-none of them is a diagnostic: it is placed on its own shapes' frontiers but gets no verdict.
-
-A point's gain is its output per GPU against the best other point at the same or a higher
-per-user speed. A point faster than every other counts as a new top speed only when it is more
-than min_gain faster; else it is compared with the fastest point. A run moved the frontier if a
-judged point gains more than min_gain; it is dominated if every judged point loses more than
-min_gain; else it is within noise.
-
-The score of a frontier is its mean output per GPU over score_range tok/s per user (the area
-under the curve over the range width); at a speed, the curve is the best point at that speed or
-faster. Bands of `band` tok/s per user show where the curve is: a band with no measured point only
-borrows the value of a faster point, so that is where the frontier is weakest known.
- The numbers are settings of the loop
-(scripts/loop_config.py).
+Rules (shapes, judging suites, targets, gain, score and bands): docs/harness.md, "Judging a run";
+the numbers are settings (loop_config.py). P99 ITL comes from the raw vllm bench results; P99
+TPOT, a per-request average that hides ITL spikes, stands in only where a client reports no ITL
+(run 5504917 conc-c16: P99 TPOT 26 ms, P99 ITL 102 ms).
 
 usage: frontier.py RUN_ID [--target general|agentic]   (prints the run's position as JSON)
 """
@@ -42,10 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from loop_config import settings
+from script_utils import DEFAULT_MODEL_PROFILE
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "results"
-DEFAULT_MODEL_PROFILE = "glm-5.3"
 # Point fields that set the load, not the request shape.
 LOAD_KEYS = {"name", "scenario", "concurrency", "request_rate", "prompts", "warmup_prompts", "passes",
              "effective_input_len", "duration", "warmup_duration", "conversations", "active"}

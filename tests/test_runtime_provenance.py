@@ -1,46 +1,27 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 import os
 import sys
-import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import tomllib
+from load_script import load_script
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-RUNTIME_SPEC = importlib.util.spec_from_file_location(
-    "runtime_fingerprint", ROOT / "scripts" / "runtime-fingerprint.py"
-)
-assert RUNTIME_SPEC and RUNTIME_SPEC.loader
-runtime_fingerprint = importlib.util.module_from_spec(RUNTIME_SPEC)
-RUNTIME_SPEC.loader.exec_module(runtime_fingerprint)
+runtime_fingerprint = load_script("runtime-fingerprint.py")
 
-RESOLVER_SPEC = importlib.util.spec_from_file_location(
-    "resolve_image_digest", ROOT / "scripts" / "resolve-image-digest.py"
-)
-assert RESOLVER_SPEC and RESOLVER_SPEC.loader
-resolve_image_digest = importlib.util.module_from_spec(RESOLVER_SPEC)
-RESOLVER_SPEC.loader.exec_module(resolve_image_digest)
+resolve_image_digest = load_script("resolve-image-digest.py")
 
-EDF_ENV_SPEC = importlib.util.spec_from_file_location(
-    "edf_environment", ROOT / "scripts" / "edf-environment.py"
-)
-assert EDF_ENV_SPEC and EDF_ENV_SPEC.loader
-edf_environment = importlib.util.module_from_spec(EDF_ENV_SPEC)
-EDF_ENV_SPEC.loader.exec_module(edf_environment)
+edf_environment = load_script("edf-environment.py")
 
-UENV_RESOLVER_SPEC = importlib.util.spec_from_file_location(
-    "resolve_uenv_digest", ROOT / "scripts" / "resolve-uenv-digest.py"
-)
-assert UENV_RESOLVER_SPEC and UENV_RESOLVER_SPEC.loader
-resolve_uenv_digest = importlib.util.module_from_spec(UENV_RESOLVER_SPEC)
-UENV_RESOLVER_SPEC.loader.exec_module(resolve_uenv_digest)
+resolve_uenv_digest = load_script("resolve-uenv-digest.py")
 
 
 class RuntimeEnvironmentTests(unittest.TestCase):

@@ -1,19 +1,15 @@
 from __future__ import annotations
 
-import importlib.util
 import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-SPEC = importlib.util.spec_from_file_location(
-    "smoke_request",
-    ROOT / "scripts" / "smoke-request.py",
-)
-assert SPEC is not None and SPEC.loader is not None
-SMOKE_REQUEST = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SMOKE_REQUEST)
+
+from load_script import load_script
+
+SMOKE_REQUEST = load_script("smoke-request.py")
 
 
 class LongContextPromptTests(unittest.TestCase):

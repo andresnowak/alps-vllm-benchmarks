@@ -23,7 +23,6 @@ Run on a login node (needs internet):
 from __future__ import annotations
 
 import argparse
-import hashlib
 import itertools
 import json
 from collections.abc import Iterator
@@ -33,6 +32,8 @@ from typing import Any
 
 from datasets import load_dataset
 from transformers import AutoTokenizer
+
+from script_utils import atomic_text, file_sha256
 
 # name -> (Hugging Face dataset, config, text of one record). None of them is gated.
 SOURCES = {
@@ -137,9 +138,8 @@ def main() -> None:
             )
             for name in names
         ]
-        path.with_suffix(".tmp").write_text("\n".join(lines) + "\n")
-        path.with_suffix(".tmp").replace(path)
-        files[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        atomic_text(path, "\n".join(lines) + "\n")
+        files[path.name] = file_sha256(path)
         print(f"wrote {path}")
 
     build = {

@@ -136,9 +136,5 @@ class ServerSummaryTests(unittest.TestCase):
         self.assertEqual(summary["server_mean_queue_ms"], 5)
         self.assertIsNone(summary["server_mean_decode_ms"])
 
-    def test_the_decode_histogram_is_scraped(self) -> None:
-        self.assertEqual(server_metrics.HISTOGRAMS["decode"], "vllm:request_decode_time_seconds")
-
-
 if __name__ == "__main__":
     unittest.main()

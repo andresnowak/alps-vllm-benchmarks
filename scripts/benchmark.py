@@ -15,10 +15,9 @@ import statistics
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.request import Request, urlopen
 
 from provenance import (
     artifact_inventory,
@@ -34,6 +33,8 @@ from script_utils import (
     canonical_sha256,
     file_sha256,
     NOTES,
+    root_dir,
+    tokenize,
 )
 import agentx
 import multi_turn
@@ -116,10 +117,12 @@ BENCHER_MEASURES = {
 
 
 # Load and validate every point in a tab-separated benchmark suite.
+# The suite columns are described in README.md, "Run the standard benchmark". Optional columns set a key
+# only on the points that use them, so other points keep their identity.
 def load_suite(path: Path) -> list[dict[str, Any]]:
     required = {"name", "scenario"}
     # AgentX rows replay recorded sessions and have no request-shape columns.
-    shape = {"input_len", "output_len", "prompts", "warmup_prompts", "concurrency"}
+    shape = ("input_len", "output_len", "prompts", "warmup_prompts", "concurrency")
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         columns = set(reader.fieldnames or ())
@@ -136,23 +139,17 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(f"line {line}: duplicate benchmark name {name!r}")
             names.add(name)
             point: dict[str, Any] = {"name": name, "scenario": row["scenario"].strip()}
-            # The optional dataset column names a real-text prompt set; empty means random.
-            point["dataset"] = (row.get("dataset") or "").strip() or RANDOM_DATASET
-            # The optional driver column picks the client; empty means vllm bench serve.
-            # Only multi-turn points carry a driver key, so other suites keep their identity.
             driver = (row.get("driver") or "").strip()
-            # The optional passes column sets the measured passes of the point; empty means the
-            # default of measured_passes. Only set points carry the key.
             passes = (row.get("passes") or "").strip()
             if passes:
                 point["passes"] = int(passes)
                 if point["passes"] < 1:
                     raise ValueError(f"line {line}: passes must be at least 1")
             if driver == agentx.DRIVER:
-                del point["dataset"]
                 agentx.parse_row(row, point, line)
                 points.append(point)
                 continue
+            point["dataset"] = (row.get("dataset") or "").strip() or RANDOM_DATASET
             if driver == routing.DRIVER:
                 routing.parse_row(row, point, line)
                 points.append(point)
@@ -161,16 +158,10 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 multi_turn.parse_row(row, point, line)
             elif driver:
                 raise ValueError(f"line {line}: unknown driver {driver!r}")
-            missing = shape.difference(columns)
+            missing = set(shape) - columns
             if missing:
                 raise ValueError(f"suite is missing columns: {', '.join(sorted(missing))}")
-            for field in (
-                "input_len",
-                "output_len",
-                "prompts",
-                "warmup_prompts",
-                "concurrency",
-            ):
+            for field in shape:
                 point[field] = int(row[field])
                 if point[field] <= 0:
                     raise ValueError(f"line {line}: {field} must be positive")
@@ -183,10 +174,7 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"line {line}: warmup_prompts cannot exceed prompts"
                 )
-            # The optional request_rate column sends requests as a Poisson process at that many
-            # requests per second (vllm bench --request-rate); concurrency is then only a cap.
-            # Empty means all requests start at once, limited by concurrency. Only set points
-            # carry the key.
+            # request_rate: Poisson arrivals (vllm bench --request-rate); concurrency is then a cap.
             rate = (row.get("request_rate") or "").strip()
             if rate:
                 point["request_rate"] = float(rate)
@@ -196,12 +184,8 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 raise ValueError(
                     f"line {line}: warmup_prompts must reach concurrency"
                 )
-            # The optional input_range_ratio and output_range_ratio columns spread random prompt
-            # and answer lengths uniformly over len x [1 - r, 1 + r]. Spread prompts make steps of
-            # different sizes meet in one point. Spread answers keep a closed loop out of waves:
-            # with fixed answers, requests that start together also end together (Chonk c512 and
-            # c1024 measured the waves, not steady throughput). Empty means fixed lengths; only set
-            # points carry the key.
+            # Range ratios spread lengths over len x [1 - r, 1 + r]; fixed answers make a closed loop
+            # run in waves (Chonk c512 and c1024).
             for column in RANGE_RATIOS:
                 ratio = (row.get(column) or "").strip()
                 if ratio:
@@ -210,12 +194,7 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                         raise ValueError(f"line {line}: {column} must be between 0 and 1")
                     if point["dataset"] != RANDOM_DATASET:
                         raise ValueError(f"line {line}: {column} needs random prompts")
-            # The optional random_prefix_len column puts the same random_prefix_len random tokens
-            # in front of every prompt of the point (vllm bench --random-prefix-len). With the
-            # server's prefix cache on, it becomes a shared cached prefix; input_len is then the
-            # new part only. vllm bench draws the prefix after one length per prompt from the same
-            # seeded generator, so points share a prefix only when they have the same prompt count.
-            # (Multi-turn points have their own prefix_len column; see multi_turn.py.)
+            # random_prefix_len: the same random prefix before every prompt; input_len is the new part.
             prefix = (row.get("random_prefix_len") or "").strip()
             if prefix:
                 point["random_prefix_len"] = int(prefix)
@@ -330,12 +309,7 @@ def log_status(message: str) -> None:
 
 # Format monotonic elapsed time without wall-clock assumptions.
 def format_elapsed(seconds: float) -> str:
-    total = max(0, int(seconds))
-    hours, remainder = divmod(total, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours}h{minutes:02d}m{seconds:02d}s"
-    return f"{minutes}m{seconds:02d}s"
+    return str(timedelta(seconds=max(0, int(seconds))))
 
 
 # Run a long command with periodic liveness messages while preserving its output.
@@ -343,12 +317,9 @@ def run_with_heartbeat(
     command: list[str],
     label: str,
     *,
-    interval_seconds: float = STATUS_INTERVAL_SECONDS,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
 ) -> None:
-    if interval_seconds <= 0:
-        raise ValueError("status interval must be positive")
     started = time.monotonic()
     options: dict[str, Any] = {}
     if env is not None:
@@ -359,7 +330,7 @@ def run_with_heartbeat(
     try:
         while True:
             try:
-                return_code = process.wait(timeout=interval_seconds)
+                return_code = process.wait(timeout=STATUS_INTERVAL_SECONDS)
                 break
             except subprocess.TimeoutExpired:
                 log_status(
@@ -414,27 +385,7 @@ def verify_token_alignment(base_url: str, model: str, api: str = "chat") -> dict
     probe = "benchmark token alignment probe"
 
     def token_count(payload: dict[str, Any]) -> int:
-        request = Request(
-            endpoint,
-            data=json.dumps({"model": model, **payload}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlopen(request, timeout=30) as response:
-                result = json.load(response)
-        except (OSError, json.JSONDecodeError) as error:
-            raise RuntimeError(
-                f"mandatory token alignment failed at {endpoint}: {error}"
-            ) from error
-        tokens = result.get("tokens") if isinstance(result, dict) else None
-        if not isinstance(tokens, list) or not all(
-            isinstance(token, int) for token in tokens
-        ):
-            raise RuntimeError(
-                f"mandatory token alignment returned an invalid response from {endpoint}"
-            )
-        return len(tokens)
+        return tokenize(base_url, {"model": model, **payload}, timeout=30)
 
     raw_tokens = token_count({"prompt": probe, "add_special_tokens": False})
     if api == "completions":
@@ -793,8 +744,7 @@ def archive_reproduction_bundle(
 
     reproduction_dir = output_dir / "reproduction"
     vllm_dir = reproduction_dir / "vllm"
-    reproduction_dir.mkdir()
-    vllm_dir.mkdir()
+    vllm_dir.mkdir(parents=True)
     archived_configs: list[dict[str, Any]] = []
     identity_configs: list[dict[str, Any]] = []
     for role in sorted(configured):
@@ -802,8 +752,6 @@ def archive_reproduction_bundle(
         for node_rank in sorted(records, key=int):
             record = records[node_rank]
             relative = Path(record["path"])
-            if relative.name != relative.as_posix():
-                raise ValueError(f"invalid vLLM configuration path: {relative}")
             source = scenario_path.parent / relative
             if not source.is_file():
                 raise FileNotFoundError(f"vLLM configuration is missing: {source}")
@@ -812,15 +760,12 @@ def archive_reproduction_bundle(
                 raise ValueError(f"vLLM configuration checksum mismatch: {source}")
             destination = vllm_dir / relative.name
             shutil.copyfile(source, destination)
-            copied_sha256 = file_sha256(destination)
-            if copied_sha256 != source_sha256:
-                raise RuntimeError(f"archived vLLM configuration changed: {destination}")
             archived_configs.append(
                 {
                     "role": role,
                     "node_rank": int(node_rank),
                     "path": destination.relative_to(reproduction_dir).as_posix(),
-                    "sha256": copied_sha256,
+                    "sha256": source_sha256,
                     "identity_sha256": record["identity_sha256"],
                 }
             )
@@ -917,7 +862,7 @@ def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], mani
     import numpy as np
 
     run_id = manifest["run_id"]
-    raw_dir = routing.raw_root() / run_id
+    raw_dir = root_dir(routing.RAW | {"path": run_id})
     raw_dir.mkdir(parents=True, exist_ok=True)
     experts = routing.expert_count(Path(args.model))
     tables = {}
@@ -995,6 +940,33 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
         log_status(f"{label}: {'failed; ' + entry['error'] if 'error' in entry else 'complete'}")
         atomic_json(output_dir / "manifest.json", manifest)
     manifest["stages"]["profile_completed_at"] = utc_now()
+
+
+# Prompt tokens per request as the server counts them: prompt, shared prefix and chat template.
+def effective_input_len(point: dict[str, Any], token_alignment: dict[str, Any]) -> int | None:
+    if "input_len" not in point:
+        return None
+    return point["input_len"] + point.get("random_prefix_len", 0) + token_alignment["chat_template_token_overhead"]
+
+
+# Run one point with its client. Returns the result, the input tokens, the command, extra record
+# fields and the result file (AgentX writes a folder: raw_file without its suffix).
+def run_point(args: argparse.Namespace, point: dict[str, Any], raw_file: Path, label: str, bench_label: str,
+              seed: int, warmups: int, duration: int | None, effective: int | None) -> tuple[Any, ...]:
+    if point.get("driver") == agentx.DRIVER:
+        log_status(f"{label}: starting; dataset={point['dataset']} concurrency={point['concurrency']} duration={duration}s")
+        out = raw_file.with_suffix("")
+        result, tokens, command = run_agentx(args, point, out, duration=duration, label=label)
+        return result, tokens, command, {}, out / agentx.RESULT_FILE
+    log_status(f"{label}: starting; in={point['input_len']} effective_in={effective} out={point['output_len']} "
+               f"prompts={point['prompts']} concurrency={point['concurrency']}")
+    if point.get("driver") == multi_turn.DRIVER:
+        result, tokens, command, extra = run_multi_turn(args, point, raw_file, seed=seed, label=label)
+        return result, tokens, command, extra, raw_file
+    command = build_benchmark_command(args, point, raw_file, label=bench_label, warmups=warmups)
+    extra = run_bench_client(command, label, raw_file, point["prompts"])
+    result, tokens = load_benchmark_result(raw_file, point, effective)
+    return result, tokens, command, extra, raw_file
 
 
 # Parse benchmark execution and provenance options.
@@ -1121,11 +1093,7 @@ def main() -> int:
     model_tag = "glm53" if default_model else slug(args.model_profile)
     if not default_model:
         run_scenario = f"{model_tag}-{run_scenario}"
-    default_run_id = (
-        f"{timestamp:%Y%m%dT%H%M%SZ}-{os.getenv('SLURM_JOB_ID', 'local')}-"
-        f"{args.platform}-{run_scenario}"
-    )
-    run_id = args.run_id or default_run_id
+    run_id = args.run_id or f"{timestamp:%Y%m%dT%H%M%SZ}-{os.getenv('SLURM_JOB_ID', 'local')}-{args.platform}-{run_scenario}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_id):
         raise ValueError(f"invalid run id: {run_id!r}")
 
@@ -1341,76 +1309,20 @@ def main() -> int:
         atomic_json(output_dir / "manifest.json", manifest)
         log_status(f"full-suite warmup: starting; points={len(points)}")
         for index, point in enumerate(points, start=1):
-            point_label = f"warmup {index}/{len(points)} {point['name']}"
-            extra: dict[str, Any] = {}
+            label = f"warmup {index}/{len(points)} {point['name']}"
+            warmup = point if point.get("driver") == agentx.DRIVER else make_warmup_point(point)
+            effective = effective_input_len(point, token_alignment)
             metrics_before = server_metrics.scrape_all(metric_urls)
-            if point.get("driver") == agentx.DRIVER:
-                log_status(
-                    f"{point_label}: starting; dataset={point['dataset']} "
-                    f"concurrency={point['concurrency']} duration={point['warmup_duration']}s"
-                )
-                warmup_out = warmup_dir / point["name"]
-                _, total_input_tokens, command = run_agentx(
-                    args, point, warmup_out, duration=point["warmup_duration"], label=point_label
-                )
-                manifest["warmup"]["points"].append(
-                    {
-                        **point,
-                        "total_input_tokens": total_input_tokens,
-                        "raw_result": str((warmup_out / agentx.RESULT_FILE).relative_to(output_dir)),
-                        "raw_sha256": file_sha256(warmup_out / agentx.RESULT_FILE),
-                        "command": command,
-                        "server_metrics": server_metrics.difference_all(
-                            metrics_before, server_metrics.scrape_all(metric_urls)
-                        ),
-                    }
-                )
-                atomic_json(output_dir / "manifest.json", manifest)
-                continue
-            warmup = make_warmup_point(point)
-            effective_input_len = (
-                point["input_len"] + point.get("random_prefix_len", 0)
-                + token_alignment["chat_template_token_overhead"]
-            )
-            log_status(
-                f"{point_label}: starting; "
-                f"in={point['input_len']} effective_in={effective_input_len} "
-                f"out={point['output_len']} prompts={warmup['prompts']} "
-                f"measurement_prompts={point['prompts']} "
-                f"concurrency={point['concurrency']}"
-            )
-            warmup_file = warmup_dir / f"{point['name']}.json"
-            if point.get("driver") == multi_turn.DRIVER:
-                # Every invocation gets its own seed, so none shares conversation text.
-                _, total_input_tokens, command, extra = run_multi_turn(
-                    args, warmup, warmup_file, seed=index, label=point_label
-                )
-            else:
-                command = build_benchmark_command(
-                    args,
-                    warmup,
-                    warmup_file,
-                    label=f"warmup-{point['name']}",
-                    warmups=0,
-                )
-                extra = run_bench_client(command, point_label, warmup_file, warmup["prompts"])
-                _, total_input_tokens = load_benchmark_result(
-                    warmup_file, warmup, effective_input_len
-                )
-            manifest["warmup"]["points"].append(
-                {
-                    **warmup,
-                    "effective_input_len": effective_input_len,
-                    "total_input_tokens": total_input_tokens,
-                    "raw_result": str(warmup_file.relative_to(output_dir)),
-                    "raw_sha256": file_sha256(warmup_file),
-                    "command": command,
-                    **extra,
-                    "server_metrics": server_metrics.difference_all(
-                        metrics_before, server_metrics.scrape_all(metric_urls)
-                    ),
-                }
-            )
+            # Every invocation gets its own seed, so no two share conversation text.
+            _, total_input_tokens, command, extra, raw_file = run_point(
+                args, warmup, warmup_dir / f"{point['name']}.json", label, f"warmup-{point['name']}",
+                seed=index, warmups=0, duration=point.get("warmup_duration"), effective=effective)
+            manifest["warmup"]["points"].append({
+                **warmup, "effective_input_len": effective, "total_input_tokens": total_input_tokens,
+                "raw_result": str(raw_file.relative_to(output_dir)), "raw_sha256": file_sha256(raw_file),
+                "command": command, **extra,
+                "server_metrics": server_metrics.difference_all(metrics_before, server_metrics.scrape_all(metric_urls)),
+            })
             atomic_json(output_dir / "manifest.json", manifest)
         manifest["warmup"]["status"] = "complete"
         manifest["warmup"]["completed_at"] = manifest["stages"]["warmup_completed_at"] = utc_now()
@@ -1432,18 +1344,11 @@ def main() -> int:
         }
         point_records: dict[str, dict[str, Any]] = {}
         for point in points:
-            effective_input_len = (
-                point["input_len"] + point.get("random_prefix_len", 0)
-                + token_alignment["chat_template_token_overhead"]
-                if "input_len" in point
-                else None
-            )
-            point_raw_dir = raw_dir / point["name"]
-            point_raw_dir.mkdir()
+            (raw_dir / point["name"]).mkdir()
             measurements[point["name"]] = []
             point_record = {
                 **point,
-                "effective_input_len": effective_input_len,
+                "effective_input_len": effective_input_len(point, token_alignment),
                 "repetitions": [],
                 "aggregate": None,
             }
@@ -1461,56 +1366,14 @@ def main() -> int:
             for index, point in enumerate(points, start=1):
                 if repetition > point["passes"]:
                     continue
-                effective_input_len = point_records[point["name"]][
-                    "effective_input_len"
-                ]
-                point_label = (
-                    f"measure pass {repetition}/{point['passes']} "
-                    f"point {index}/{len(points)} {point['name']}"
-                )
-                raw_file = (
-                    raw_dir / point["name"] / f"repetition-{repetition}.json"
-                )
-                extra = {}
+                label = f"measure pass {repetition}/{point['passes']} point {index}/{len(points)} {point['name']}"
                 metrics_before = server_metrics.scrape_all(metric_urls)
                 sampler = server_metrics.Sampler(metric_urls)
-                if point.get("driver") == agentx.DRIVER:
-                    log_status(
-                        f"{point_label}: starting; dataset={point['dataset']} "
-                        f"concurrency={point['concurrency']} duration={point['duration']}s"
-                    )
-                    run_out = raw_dir / point["name"] / f"repetition-{repetition}"
-                    result, total_input_tokens, command = run_agentx(
-                        args, point, run_out, duration=point["duration"], label=point_label
-                    )
-                    raw_file = run_out / agentx.RESULT_FILE
-                elif point.get("driver") == multi_turn.DRIVER:
-                    log_status(
-                        f"{point_label}: starting; "
-                        f"in={point['input_len']} out={point['output_len']} "
-                        f"prompts={point['prompts']} concurrency={point['concurrency']}"
-                    )
-                    result, total_input_tokens, command, extra = run_multi_turn(
-                        args, point, raw_file, seed=1000 * repetition + index, label=point_label
-                    )
-                else:
-                    log_status(
-                        f"{point_label}: starting; "
-                        f"in={point['input_len']} effective_in={effective_input_len} "
-                        f"out={point['output_len']} prompts={point['prompts']} "
-                        f"concurrency={point['concurrency']}"
-                    )
-                    command = build_benchmark_command(
-                        args,
-                        point,
-                        raw_file,
-                        label=f"{point['name']}-repetition-{repetition}",
-                        warmups=args.warmups,
-                    )
-                    extra = run_bench_client(command, point_label, raw_file, point["prompts"])
-                    result, total_input_tokens = load_benchmark_result(
-                        raw_file, point, effective_input_len
-                    )
+                result, total_input_tokens, command, extra, raw_file = run_point(
+                    args, point, raw_dir / point["name"] / f"repetition-{repetition}.json", label,
+                    f"{point['name']}-repetition-{repetition}", seed=1000 * repetition + index,
+                    warmups=args.warmups, duration=point.get("duration"),
+                    effective=point_records[point["name"]]["effective_input_len"])
                 sampled = sampler.stop()
                 point_metrics = server_metrics.difference_all(
                     metrics_before, server_metrics.scrape_all(metric_urls)

@@ -10,23 +10,22 @@ Claude Code (`claude -p`) or Pi (`pi -p`); AGENTS lists the models.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from loop_config import settings
-from script_utils import NOTES
+from script_utils import DEFAULT_MODEL_PROFILE, notes_folder, root_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = ROOT / "scripts" / "harness-analysis-prompt.md"
 SKILLS = ("benchmarking", "diagnosis")
 # The models the loop may use. Analysis runs on Opus 5.5 at medium effort unless told otherwise.
 AGENTS = {
-    "opus-5.5": {"cli": "claude", "model": "claude-opus-5-5", "effort": "medium"},
-    "sol-6.2": {"cli": "pi", "model": "openai-codex/gpt-6.2-sol", "effort": "medium"},
-    "luna-6": {"cli": "pi", "model": "openai-codex/gpt-6-luna", "effort": "medium"},
+    "opus-5.5": {"cli": "claude", "model": "claude-opus-5-5"},
+    "sol-6.2": {"cli": "pi", "model": "openai-codex/gpt-6.2-sol"},
+    "luna-6": {"cli": "pi", "model": "openai-codex/gpt-6-luna"},
 }
 # Read-only tools: Claude Code permission rules, Pi tool names.
 CLAUDE_TOOLS = ("Read", "Grep", "Glob", "Bash(ls:*)", "Bash(du:*)", "Bash(head:*)", "Bash(zcat:*)")
@@ -67,13 +66,6 @@ def schema(max_proposals: int) -> dict[str, Any]:
     }
 
 
-def root_dir(record: dict[str, Any]) -> Path:
-    """A folder recorded relative to a root that can move: {root_env, default_root, path}."""
-    root = os.getenv(record["root_env"]) or record["default_root"]
-    base = Path(os.path.expandvars(root))
-    return (base if base.is_absolute() else ROOT / base) / record["path"]
-
-
 # The host checkpoint of a model profile: the last MODEL_DIR= its env file (or a sourced one) sets.
 def model_dir(profile: str) -> str | None:
     found = None
@@ -93,15 +85,10 @@ def logs_dir(manifest: dict[str, Any]) -> Path:
 # Folders outside the repository the agent reads: the checkpoint (config.json, safetensors
 # headers), the logs and the profile traces.
 def readable_dirs(manifest: dict[str, Any]) -> list[str]:
-    dirs = [model_dir(manifest["scenario"].get("model_profile", "glm-5.3")), str(logs_dir(manifest))]
+    dirs = [model_dir(manifest["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE)), str(logs_dir(manifest))]
     if manifest.get("profiles"):
         dirs.append(str(root_dir(manifest["profiles"]["dir"])))
     return [d for d in dirs if d and Path(d).exists()]
-
-
-# Runs from before 2026-12-02 have no notes record; they use the default root.
-def notes_folder(manifest: dict[str, Any]) -> Path:
-    return root_dir(manifest.get("notes") or NOTES | {"path": manifest["run_id"]})
 
 
 def names(directory: Path, pattern: str) -> str:
@@ -116,8 +103,7 @@ def profile_summary(manifest: dict[str, Any]) -> str:
     path = root_dir(profiles["dir"]) / "summary.json"
     if not path.is_file():
         return f"no summary.json in {path.parent}; run scripts/trace_summary.py on it"
-    traces = json.loads(path.read_text())
-    return json.dumps(traces, indent=1)[:30000]
+    return path.read_text()[:30000]
 
 
 def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[str, Any],
@@ -130,7 +116,7 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         experiment=experiment["id"], target=experiment.get("target", "general"), by=experiment.get("by", "user"),
         hypothesis=experiment.get("hypothesis", ""), parent=experiment.get("parent") or "none",
         run_id=manifest["run_id"], results_dir=ROOT / "results" / manifest["run_id"],
-        model_dir=model_dir(manifest["scenario"].get("model_profile", "glm-5.3")) or "unknown",
+        model_dir=model_dir(manifest["scenario"].get("model_profile", DEFAULT_MODEL_PROFILE)) or "unknown",
         logs_dir=logs_dir(manifest),
         profiles=(f"{root_dir(profiles['dir'])} ({profiles['profiler']}; windows: "
                   f"{json.dumps(profiles['windows'])})" if profiles else "none for this run"),
@@ -145,9 +131,8 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
     )
 
 
-def command(agent: str, text: str, effort: str | None = None, dirs: list[str] = ()) -> list[str]:
+def command(agent: str, text: str, effort: str, dirs: list[str] = ()) -> list[str]:
     spec = AGENTS[agent]
-    effort = effort or spec["effort"]
     if spec["cli"] == "claude":
         return ["claude", "-p", text, "--model", spec["model"], "--effort", effort, "--output-format", "json",
                 "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk", "--max-turns", str(MAX_TURNS),
@@ -201,19 +186,13 @@ def validate(result: dict[str, Any]) -> dict[str, Any]:
             value = proposal.get(key)
             if not (isinstance(value, str) and (value in rule if isinstance(rule, tuple) else value.strip())):
                 raise ValueError(f"proposal field {key}={value!r} is not valid")
+        # The driver checks layers and kernel evidence itself; a wrong type here would crash it.
         if proposal.get("nodes") is not None and not isinstance(proposal["nodes"], int):
             raise ValueError("proposal nodes must be an integer or null")
-        evidence = proposal.get("evidence")
-        if proposal["kind"] == "kernel" and not isinstance(evidence, dict):
-            raise ValueError("a kernel proposal needs evidence")
-        layer = proposal.get("layer")
-        if proposal["kind"] == "layer" and not (isinstance(layer, dict)
-                                                and layer.get("id") in proposal["scenario"].split("+")):
-            raise ValueError("a layer proposal needs a layer whose id its scenario uses")
     return result
 
 
-def analyze(agent: str, text: str, effort: str | None = None, dirs: list[str] = ()) -> dict[str, Any]:
+def analyze(agent: str, text: str, effort: str, dirs: list[str] = ()) -> dict[str, Any]:
     check_available(agent)
     done = subprocess.run(command(agent, text, effort, dirs), check=False, capture_output=True, text=True, timeout=TIMEOUT, cwd=ROOT,
                           stdin=subprocess.DEVNULL)

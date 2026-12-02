@@ -15,8 +15,8 @@ Measurements this repository records are named as they appear in `summary.tsv` a
 
 - **Name the target first.** An experiment optimizes for one kind of traffic: general serving
   (standard, mixed text, Poisson arrivals, multi-turn chat) or agentic work (AgentX sessions, then
-  poisson-agentic). The target picks the judging suites (`TARGET_SUITES` in `scripts/frontier.py`:
-  general → pareto-decode-c1024 and poisson-decode, agentic → AgentX), and their request shapes
+  poisson-agentic). The target picks the judging suites (the loop's `target_suites` setting;
+  by default general → pareto-decode-c1024 and poisson-decode, agentic → AgentX), and their request shapes
   are the frontiers the run is judged on. A run on other shapes is a diagnostic: good for finding
   a cause, but it gets no verdict. A win on random-token concurrency says little about agentic
   sessions. AgentX is the closest to real agentic traffic.
@@ -108,7 +108,7 @@ and say in the notes which assumptions you made:
 
 ## Not measured yet (candidates)
 
-`vllm:iteration_tokens_total` (tokens per step), preemptions and waiting by reason, ITL time series against prefill arrivals, per-DP-rank tokens and KV, a uniform-routing control per EP setup, SM clocks and power, KV-transfer time, NIC counters, step time against the floor, speculation acceptance on real text, CUDA-graph coverage.
+ITL time series against prefill arrivals, per-DP-rank tokens and KV, a uniform-routing control per EP setup, SM clocks and power, KV-transfer time, NIC counters, step time against the floor, speculation acceptance on real text, CUDA-graph coverage.
 
 ## Sources
 

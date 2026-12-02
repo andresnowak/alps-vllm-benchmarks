@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import harness
 import harness_agent as ha
+from test_harness import Base
 
 PROPOSAL = {"target": "general", "model_profile": "chonk-fp8", "scenario": "min-nodes-1+moe-triton+eplb",
             "suite": "benchmarks/standard-mixed.tsv", "nodes": None, "hypothesis": "EPLB balances real text",
@@ -22,18 +22,11 @@ ANSWER = {"notes": "Looked at: x.", "verdict": "within noise", "bottleneck": "H.
 
 
 class AnswerTests(unittest.TestCase):
-    def test_claude_runs_read_only_on_opus_at_medium_effort(self) -> None:
-        command = ha.command("opus-5.5", "hi")
-        self.assertEqual(command[command.index("--model") + 1], "claude-opus-5-5")
-        self.assertEqual(command[command.index("--effort") + 1], "medium")
-        tools = command[command.index("--allowedTools") + 1:]
-        self.assertFalse([t for t in tools if t.startswith(("Write", "Edit")) or t == "Bash"])
-
-    def test_pi_loads_both_skills_with_read_only_tools(self) -> None:
-        command = ha.command("sol-6.2", "hi", effort="high")
-        self.assertEqual(command[command.index("--thinking") + 1], "high")
-        self.assertEqual(command[command.index("--tools") + 1], "read,grep,find,ls")
-        self.assertEqual(command.count("--skill"), 2)
+    def test_both_clis_run_read_only(self) -> None:
+        claude = ha.command("opus-5.5", "hi", "medium")
+        self.assertFalse([t for t in claude[claude.index("--allowedTools") + 1:] if t.startswith(("Write", "Edit")) or t == "Bash"])
+        pi = ha.command("sol-6.2", "hi", "high")
+        self.assertEqual((pi[pi.index("--tools") + 1], pi.count("--skill")), ("read,grep,find,ls", 2))
 
     def test_answers_come_from_claude_structured_output_or_pi_text(self) -> None:
         envelope = json.dumps({"structured_output": ANSWER, "session_id": "s", "is_error": False})
@@ -45,35 +38,23 @@ class AnswerTests(unittest.TestCase):
             ha.validate({"notes": ""})
         with self.assertRaisesRegex(ValueError, "kind"):
             ha.validate({**ANSWER, "proposals": [{**PROPOSAL, "kind": "rewrite"}]})
-        with self.assertRaisesRegex(ValueError, "layer whose id"):
-            ha.validate({**ANSWER, "proposals": [{**PROPOSAL, "kind": "layer", "layer": {"id": "decode-x"}}]})
         with self.assertRaisesRegex(ValueError, "at most 2"):
             ha.validate({**ANSWER, "proposals": [PROPOSAL] * 3})
 
 
-class AnalyzeRunTests(unittest.TestCase):
+class AnalyzeRunTests(Base):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        temp = Path(self.directory.name)
-        run = temp / "results" / "r1"
+        super().setUp()
+        run = harness.RESULTS / "r1"
         run.mkdir(parents=True)
-        manifest = {"run_id": "r1", "slurm": {"job_id": "5"}, "scenario": {"model_profile": "chonk-fp8"}, "notes": {"root_env": "NOTES_ROOT", "default_root": "notes", "path": "r1"}}
-        (run / "manifest.json").write_text(json.dumps(manifest))
-        for name, value in {"LEDGER": temp / "ledger.jsonl", "RESULTS": temp / "results"}.items():
-            patcher = mock.patch.object(harness, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        (run / "manifest.json").write_text(json.dumps({"run_id": "r1", "slurm": {"job_id": "5"},
+                                                       "scenario": {"model_profile": "chonk-fp8"}}))
         for target, value in {"frontier.position": lambda run_id, target=None: {"verdict": "first"},
                               "harness_agent.prompt": lambda *a: "prompt"}.items():
-            patcher = mock.patch(target, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        patcher = mock.patch.dict(os.environ, {"NOTES_ROOT": str(temp / "notes")})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+            self.enterContext(mock.patch(target, value))
+        self.enterContext(mock.patch.dict(os.environ, {"NOTES_ROOT": str(self.temp / "notes")}))
         harness.append("e0001", "done", run_id="r1", model_profile="chonk-fp8", scenario="s", suite="x", target="general")
-        self.notes = temp / "notes" / "r1" / "NOTES.md"
+        self.notes = self.temp / "notes" / "r1" / "NOTES.md"
 
     def test_notes_are_written_and_proposals_added_with_the_run_as_parent(self) -> None:
         with mock.patch("harness_agent.analyze", lambda *a: dict(ANSWER)), mock.patch("builtins.print"):

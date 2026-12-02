@@ -25,7 +25,7 @@ flowchart TB
     R -- run, profile --> A
     L -- history, lineage --> A
     N -- proposals --> L
-    K -. over 24 nodes .-> Y
+    K -. over max_loop_nodes .-> Y
     Y -. approve / reject .-> L
     K -. kernel .-> X[[Claude Code session]]
     X -. close + new proposal .-> L
@@ -41,7 +41,7 @@ flowchart TB
 1. You name the target: general serving or agentic. It picks the judging suites, and their request shapes are the frontiers the run is judged on.
 2. The job serves the scenario, runs the suite and writes the run record.
 3. The driver collects the run and places it on its frontier.
-4. The agent reads the run, writes its notes and proposes at most two next runs.
+4. The agent reads the run, writes its notes and proposes at most `max_proposals` next runs.
 5. The driver checks each proposal and submits it, or parks it for you.
 
 ## Experiment states
@@ -55,7 +55,7 @@ stateDiagram-v2
     [*] --> proposed
     proposed --> queued
     proposed --> queued: layer (written first)
-    proposed --> awaiting_approval: over 24 nodes
+    proposed --> awaiting_approval: over max_loop_nodes
     proposed --> kernel_work: kernel
     proposed --> refused: invalid, duplicate, gate, line stopped
     awaiting_approval --> submitted: approve
@@ -79,7 +79,7 @@ analysis can run again with `harness analyze`.
 | `harness.py tick` | Collect, check, and print what it would submit |
 | `harness.py tick --submit [--analyze]` | The same, but submit, and analyse finished runs |
 | `harness.py analyze ID [--agent A] [--effort E]` | One agent call on a finished run |
-| `harness.py status` | Whether the loop runs; your instructions; what waits for you, runs, finished; layers not committed yet |
+| `harness.py status` | Whether the loop runs; your instructions; what waits for you, runs, finished |
 | `harness.py approve\|reject ID` | Answer a parked job |
 | `harness.py open ID` / `close ID --reason "..."` | Start or resume the session for kernel work / end it |
 
@@ -96,20 +96,7 @@ They can narrow or redirect the work. They cannot lift the rules below: the driv
 
 ## Settings
 
-Every number the loop decides with is a setting (`scripts/loop_config.py`). Your values go to `harness/config.json`, and the driver reads them at every step. `harness.py config` lists them; the loop records the values it starts with in the ledger.
-
-| Setting | Default | What it does |
-|---|---|---|
-| `target_suites` | general: `pareto-decode-c1024`, `poisson-decode`; agentic: `agentx` | suites whose request shapes judge each target |
-| `ttft_target_ms`, `tpot_target_ms` | 1000, 50 | serving targets for a point to count (TPOT also for P99 ITL) |
-| `min_gain` | 0.05 | smallest gain that moves the frontier |
-| `score_range`, `band` | [20, 100], 20 | tok/s per user of the score, width of the bands |
-| `line_stop` | 2 | runs in a row without a frontier move that end a line |
-| `max_loop_nodes`, `max_user_nodes` | 24, 64 | nodes without your approval; all your running nodes |
-| `retries` | 1 | resubmits of a retriable failure |
-| `max_proposals`, `kernel_min_gap` | 2, 1.5 | proposals per analysis; floor gap for a kernel proposal |
-| `agent`, `effort` | `opus-5.5`, agent's own | the analysis agent |
-| `max_analyses`, `max_hours`, `interval_s` | 16, 24, 600 | when `harness.py loop` stops, and how often it ticks |
+Every number the loop decides with is a setting (`scripts/loop_config.py`): node budgets, `min_gain`, `line_stop`, serving targets, judging suites, the agent, and when `loop` stops. `harness.py config` lists them with their defaults and meaning. Your values go to `harness/config.json`; the driver reads them at every step, and `loop` records them in the ledger when it starts.
 
 ## Rules
 
@@ -120,18 +107,20 @@ Every number the loop decides with is a setting (`scripts/loop_config.py`). Your
 | A proposal must | resolve, not repeat a complete run (same profile, scenario, suite file, nodes), fit the budget |
 | Before submit | all checks again (a result may have come in since) |
 | Retriable failure | submitted `retries` more times |
-| New setting (`kind: layer`) | the driver writes the layer to `config/scenarios/` and runs it, no approval; settings only (`server`, `role_server`, `environment`), no layout, no code; commit it once its run passes |
+| New setting (`kind: layer`) | the driver writes the layer to `config/scenarios/` and runs it, no approval; settings only (`server`, `role_server`, `environment`), no layout, no code; commit it once its run passes (`git status` shows it) |
 | A line (a run and its parents) | ends after `line_stop` runs in a row that did not move the frontier (diagnostics count as not moving); the agent must start from another run (`parent`) |
 | Kernel or library work | never run by the loop; an interactive session that you steer |
 | Agent kernel proposal, gate | a profiled run, a floor gap of at least `kernel_min_gap`, and setting or layout changes already tried |
 
 ## The analysis agent
 
-| Agent | Runs through | Model | Effort |
-|---|---|---|---|
-| `opus-5.5` (default) | `claude -p` | `claude-opus-5-5` | medium |
-| `sol-6.2` | `pi -p` | `openai-codex/gpt-6.2-sol` | medium |
-| `luna-6` | `pi -p` | `openai-codex/gpt-6-luna` | medium |
+| Agent (setting `agent`) | Runs through | Model |
+|---|---|---|
+| `opus-5.5` (default) | `claude -p` | `claude-opus-5-5` |
+| `sol-6.2` | `pi -p` | `openai-codex/gpt-6.2-sol` |
+| `luna-6` | `pi -p` | `openai-codex/gpt-6-luna` |
+
+The thinking effort is the setting `effort` (default medium).
 
 - It loads the `benchmarking` and `diagnosis` skills.
 - **Theory first:** it works out the floors from the architecture (bytes, FLOPs, network) before it reads the profile. There is no floors script, on purpose.
@@ -155,15 +144,10 @@ What the agent gets:
 
 - One frontier per model and request shape (client, dataset, lengths, arrival mode), across suite files.
 - Axes: output tok/s per GPU against tok/s per user (1000 / mean TPOT).
-- A point counts within the targets only: TTFT < 1 s, mean TPOT < 50 ms, P99 ITL < 50 ms.
-- The target judges only the shapes of its suites (`TARGET_SUITES` in `frontier.py`):
-
-  | Target | Judging suites |
-  |---|---|
-  | general | `pareto-decode-c1024.tsv`, `poisson-decode.tsv` |
-  | agentic | `agentx.tsv` |
-
-  A run with none of these shapes is a **diagnostic**: it gets no verdict.
+- A point counts within the targets only (settings `ttft_target_ms`, `tpot_target_ms`): by default TTFT < 1 s, mean TPOT < 50 ms, P99 ITL < 50 ms.
+- The target judges only the shapes of its suites (setting `target_suites`; by default general:
+  `pareto-decode-c1024`, `poisson-decode`; agentic: `agentx`). A run with none of these shapes is a
+  **diagnostic**: it gets no verdict.
 - A run **moved the frontier** when a judged point gains more than 5% at the same or a higher per-user speed. A point faster than all others counts only when it is more than 5% faster.
 - **Score:** the mean output tok/s per GPU over 20-100 tok/s per user, before and after the run. **Bands** of 20 tok/s per user show where the curve is; a band with no measured point is where it is weakest known.
 

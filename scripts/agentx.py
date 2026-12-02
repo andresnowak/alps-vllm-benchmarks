@@ -124,37 +124,26 @@ def download(agentx: Path, points: list[dict[str, Any]], cache: Path) -> tuple[l
 
 
 def _metric(data: dict[str, Any], tag: str, stat: str) -> float:
-    # Per-run exports keep each metric at the top level; aggregate exports nest them.
-    entry = data.get(tag, data.get("metrics", {}).get(tag))
+    entry = data.get(tag)
     if not isinstance(entry, dict) or entry.get(stat) is None:
         raise RuntimeError(f"AgentX result has no {tag}.{stat}")
     return float(entry[stat])
 
 
-# AIPerf's per-run export as the metrics that vllm bench serve reports.
+# AIPerf's per-run export as the summary measures vllm bench serve reports (benchmark.
+# BENCHER_MEASURES); the export itself is kept in the run record for everything else.
 def load_result(output_dir: Path, point: dict[str, Any]) -> tuple[dict[str, Any], int]:
     path = output_dir / RESULT_FILE
     if not path.is_file():
         raise RuntimeError(f"{point['name']}: AgentX wrote no {RESULT_FILE}")
     data = json.loads(path.read_text())
-    metadata = data.get("metadata", {})
     result: dict[str, Any] = {
         "request_throughput": _metric(data, "request_throughput", "avg"),
         "output_throughput": _metric(data, "output_token_throughput", "avg"),
         "total_token_throughput": _metric(data, "total_token_throughput", "avg"),
-        # Interactivity: output tokens per second one session sees.
-        "mean_output_throughput_per_user": _metric(data, "output_token_throughput_per_user", "avg"),
-        "p90_output_throughput_per_user": _metric(data, "output_token_throughput_per_user", "p90"),
-        "context_overflow_count": data.get("context_overflow_count"),
-        "submission_valid": metadata.get("submission_valid"),
+        "completed": int(_metric(data, "request_count", "avg")),
     }
-    for metric, tag in (("ttft", "time_to_first_token"), ("tpot", "inter_token_latency"),
-                        ("e2el", "request_latency")):
+    for metric, tag in (("ttft", "time_to_first_token"), ("tpot", "inter_token_latency")):
         result[f"mean_{metric}_ms"] = _metric(data, tag, "avg")
-        for percentile in (50, 90, 99):
-            result[f"p{percentile}_{metric}_ms"] = _metric(data, tag, f"p{percentile}")
-    count = data.get("request_count")
-    completed = int(count["avg"] if isinstance(count, dict) else count or 0)
-    result["completed"] = completed
-    input_tokens = data.get("total_input_tokens") or data.get("input_sequence_length", {}).get("sum")
-    return result, int(input_tokens or 0)
+        result[f"p99_{metric}_ms"] = _metric(data, tag, "p99")
+    return result, int(_metric(data, "input_sequence_length", "sum"))

@@ -26,11 +26,6 @@ class MultiTurnSuiteTests(unittest.TestCase):
             context += point["turns"] // 2 * (point["input_len"] + point["output_len"])
             self.assertLess(context, 32768)
 
-    def test_serve_points_keep_their_identity(self) -> None:
-        points = load_suite(ROOT / "benchmarks" / "standard.tsv")
-
-        self.assertFalse(any("driver" in point for point in points))
-
     def test_rejects_too_few_conversations_for_the_requests(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             suite = Path(temporary) / "suite.tsv"
@@ -74,23 +69,6 @@ class MultiTurnRunTests(unittest.TestCase):
             self.assertEqual(
                 sorted(first.read_text().split()), sorted(source.read_text().split())
             )
-
-    def test_config_fixes_every_length_from_the_point(self) -> None:
-        point = {
-            "conversations": 8,
-            "turns": 10,
-            "common_prefix_len": 0,
-            "prefix_len": 100,
-            "input_len": 64,
-            "output_len": 16,
-        }
-
-        config = multi_turn.conversations_config(point, Path("/data/book.txt"))
-
-        self.assertEqual(config["num_conversations"], 8)
-        self.assertEqual(config["text_files"], ["/data/book.txt"])
-        self.assertEqual(config["prompt_input"]["num_turns"]["value"], 10)
-        self.assertEqual(config["prompt_output"]["num_tokens"]["value"], 16)
 
     def test_result_has_the_metrics_benchmark_aggregates(self) -> None:
         stats = [

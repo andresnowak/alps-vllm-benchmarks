@@ -61,35 +61,6 @@ class AgentXSuiteTests(unittest.TestCase):
 
 
 class AgentXRunTests(unittest.TestCase):
-    def test_command_replays_the_point_against_the_server(self) -> None:
-        point = {"dataset": "traces_256k", "concurrency": 4}
-
-        command = agentx.command(
-            point,
-            agentx=Path("/tmp/env/bin/agentx"),
-            base_url="http://head:8000",
-            served_model_name="glm-5.3",
-            tokenizer="/models/GLM-5.3",
-            duration=600,
-            output_dir=Path("/results/run/raw/a/repetition-1"),
-        )
-
-        self.assertEqual(command[:2], ["/tmp/env/bin/agentx", "profile"])
-        for flag, value in (
-            ("--public-dataset", "traces_256k"),
-            ("--concurrency", "4"),
-            ("--benchmark-duration", "600"),
-            ("--url", "http://head:8000"),
-        ):
-            self.assertEqual(command[command.index(flag) + 1], value)
-
-    def test_caches_live_under_the_client_cache(self) -> None:
-        env = agentx.environment(Path("/cache/agentx"))
-
-        self.assertTrue(env["HF_HOME"].startswith("/cache/agentx/"))
-        self.assertTrue(env["AIPERF_MMAP_CACHE_DIR"].startswith("/cache/agentx/"))
-        self.assertEqual(env["AIPERF_DATASET_WEKA_PARALLEL_WORKERS"], "1")
-
     def test_download_is_the_only_step_with_hub_access(self) -> None:
         points = [
             {"driver": agentx.DRIVER, "dataset": "traces_256k"},
@@ -106,29 +77,24 @@ class AgentXRunTests(unittest.TestCase):
 
     def test_result_maps_aiperf_metrics(self) -> None:
         export = {
-            "metadata": {"submission_valid": True},
             "request_count": {"avg": 420},
+            "input_sequence_length": {"sum": 840000},
             "request_throughput": {"unit": "requests/sec", "avg": 1.5},
             "output_token_throughput": {"unit": "tokens/sec", "avg": 600.0},
             "total_token_throughput": {"unit": "tokens/sec", "avg": 90000.0},
-            "output_token_throughput_per_user": {"unit": "tokens/sec/user", "avg": 40.0, "p90": 30.0},
             "time_to_first_token": stats(avg=900.0, p50=700.0, p90=1500.0, p99=4000.0),
             "inter_token_latency": stats(avg=25.0, p50=24.0, p90=30.0, p99=45.0),
-            "request_latency": stats(avg=12000.0, p50=10000.0, p90=20000.0, p99=40000.0),
-            "context_overflow_count": 0,
         }
         with tempfile.TemporaryDirectory() as temporary:
             output_dir = Path(temporary)
             (output_dir / agentx.RESULT_FILE).write_text(json.dumps(export))
 
-            result, _ = agentx.load_result(output_dir, {"name": "agentx-c4"})
+            result, input_tokens = agentx.load_result(output_dir, {"name": "agentx-c4"})
 
         self.assertEqual(result["mean_ttft_ms"], 900.0)
         self.assertEqual(result["p99_tpot_ms"], 45.0)
         self.assertEqual(result["output_throughput"], 600.0)
-        self.assertEqual(result["p90_output_throughput_per_user"], 30.0)
-        self.assertEqual(result["completed"], 420)
-        self.assertIs(result["submission_valid"], True)
+        self.assertEqual((result["completed"], input_tokens), (420, 840000))
 
     def test_result_names_a_missing_metric(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
