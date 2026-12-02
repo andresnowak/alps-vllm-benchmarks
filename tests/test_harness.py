@@ -107,6 +107,19 @@ class HarnessTests(Base):
         self.assertEqual(self.state(flaky)["state"], "failed")
 
 
+class UniformRoutingTests(Base):
+    def test_only_random_token_suites_get_uniform_routing(self) -> None:
+        suites = ROOT / "benchmarks"
+        self.assertEqual(harness.with_uniform_routing("min-nodes-1", suites / "poisson-decode.tsv"), "min-nodes-1+routing-uniform")
+        self.assertEqual(harness.with_uniform_routing("baseline", suites / "standard.tsv"), "routing-uniform")
+        for real in ("chat.tsv", "agentic.tsv", "standard-mixed.tsv", "rl-coding.tsv", "routing.tsv"):
+            self.assertEqual(harness.with_uniform_routing("min-nodes-1", suites / real), "min-nodes-1", real)
+        self.assertEqual(harness.with_uniform_routing("x+routing-uniform", suites / "standard.tsv"), "x+routing-uniform")
+
+    def test_a_proposal_records_the_scenario_that_runs(self) -> None:
+        self.assertEqual(self.state(self.propose())["scenario"], "min-nodes-1+moe-triton+routing-uniform")
+
+
 class AdoptTests(Base):
     def test_a_complete_run_starts_a_line_as_a_done_experiment(self) -> None:
         run = harness.LEDGER.parent / "results" / "r9"
@@ -303,7 +316,8 @@ class SweepTests(ScenarioBase):
 
     def sweep(self, sweep: str, scenario: str = PD) -> list[str]:
         before = len(harness.experiments())
-        self.propose(scenario=scenario, model_profile="chonk-fp8", sweep=sweep, parent="run-a")
+        self.propose(scenario=scenario, model_profile="chonk-fp8", sweep=sweep, parent="run-a",
+                     suite="benchmarks/rl-coding.tsv")
         return [f"e{n:04d}" for n in range(before + 1, len(harness.experiments()) + 1)]
 
     def test_a_sweep_is_one_layer_run_per_value_with_the_same_parent(self) -> None:

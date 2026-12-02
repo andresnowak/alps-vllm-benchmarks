@@ -1,0 +1,7 @@
+{
+  "id": "routing-uniform",
+  "description": "MoE routing simulated as uniform random: each token gets top-k distinct experts drawn uniformly (vLLM VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random, which takes precedence over the model's own router, Apertus2's quantile balancing included). Random token IDs are inputs the router never saw: it sends them to a few catch-all experts, so a random-token run measures an imbalance real text does not have (Chonk FP8 busiest EP rank / mean: 1.46 at EP4 and 2.97 at EP16 on random tokens, 1.07 and 1.28 on English web text; routing profile job 5506942). submit-serve.py and the harness add this layer to every suite whose points all use random tokens. The generated text is meaningless; lengths are fixed by ignore_eos, so speed is not affected.",
+  "environment": {
+    "VLLM_MOE_ROUTING_SIMULATION_STRATEGY": "uniform_random"
+  }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.metadata
 import json
@@ -36,6 +37,23 @@ def file_sha256(path: Path) -> str:
 
 
 # Atomically replace a text file after syncing its complete contents.
+UNIFORM_ROUTING = "routing-uniform"
+
+
+# Random token IDs are inputs the router never saw: it sends them to a few catch-all experts
+# (config/scenarios/routing-uniform.json). A suite whose every point uses random tokens therefore
+# runs with uniform simulated routing; real-text, multi-turn, rollout and routing suites keep the
+# model's own router.
+def with_uniform_routing(scenario: str, suite: Path) -> str:
+    if not suite.is_file() or UNIFORM_ROUTING in scenario.split("+"):
+        return scenario
+    with suite.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    if not rows or any((r.get("driver") or "").strip() or (r.get("dataset") or "").strip() not in ("", "random") for r in rows):
+        return scenario
+    return UNIFORM_ROUTING if scenario == "baseline" else f"{scenario}+{UNIFORM_ROUTING}"
+
+
 def atomic_text(path: Path, value: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(

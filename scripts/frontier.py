@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from loop_config import settings
-from script_utils import DEFAULT_MODEL_PROFILE
+from script_utils import DEFAULT_MODEL_PROFILE, UNIFORM_ROUTING
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "results"
@@ -37,12 +37,16 @@ def model(manifest: dict[str, Any]) -> str:
 
 
 # A point's request shape, as a readable key: client/dataset/input/output/arrival (other fields).
-def shape(point: dict[str, Any]) -> str:
+# A run with simulated uniform routing (routing-uniform) is on its own frontier: its MoE balance is
+# not the model's.
+def shape(point: dict[str, Any], manifest: dict[str, Any] | None = None) -> str:
     fields = {k: v for k, v in point.items()
               if k not in LOAD_KEYS and v is not None and not isinstance(v, (dict, list))}
     head = [str(fields.pop("driver", "serve")), *(str(fields.pop(k, "")) for k in ("dataset", "input_len", "output_len"))]
     extra = ",".join(f"{k}={v}" for k, v in sorted(fields.items()))
-    return "/".join([*head, "poisson" if point.get("request_rate") else "closed"]) + (f" ({extra})" if extra else "")
+    uniform = UNIFORM_ROUTING in ((manifest or {}).get("scenario") or {}).get("components", [])
+    return ("/".join([*head, "poisson" if point.get("request_rate") else "closed"]) + (f" ({extra})" if extra else "")
+            + (" [uniform routing]" if uniform else ""))
 
 
 # P99 ITL of a point: the mean over its passes' raw results, or None where the client has none.
@@ -78,7 +82,7 @@ def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
             if mean["mean_ttft_ms"] >= config["ttft_target_ms"] or max(mean["mean_tpot_ms"], tail) >= config["tpot_target_ms"]:
                 continue
             user = 1000.0 / mean["mean_tpot_ms"]
-        found.append({"run_id": manifest["run_id"], "point": point["name"], "gpus": gpus, "shape": shape(point),
+        found.append({"run_id": manifest["run_id"], "point": point["name"], "gpus": gpus, "shape": shape(point, manifest),
                       "user": user, "per_gpu": mean["output_throughput"] / gpus})
     return found
 
@@ -138,7 +142,7 @@ def judged_shapes(target: str | None, runs: list[dict[str, Any]], mine: dict[str
     if target is None:
         return None
     suites = config["target_suites"][target]
-    return {shape(point) for m in [*runs, mine] if m["suite"]["path"] in suites for point in m["points"]}
+    return {shape(point, m) for m in [*runs, mine] if m["suite"]["path"] in suites for point in m["points"]}
 
 
 def verdict_of(rows: list[dict[str, Any]], judged_others: list[dict[str, Any]], judging: bool, min_gain: float) -> str:
@@ -162,7 +166,7 @@ def position(run_id: str, runs: list[dict[str, Any]] | None = None, target: str 
     me = next(m for m in runs if m["run_id"] == run_id)
     runs = [m for m in runs if m["run_id"] != run_id and model(m) == model(me)]
     judged = judged_shapes(target, runs, me, config)
-    my_shapes = {shape(point) for point in me["points"]}
+    my_shapes = {shape(point, me) for point in me["points"]}
     judging = judged is None or bool(my_shapes & judged)
     counts = (lambda s: True) if judged is None else (lambda s: s in judged)
     others = [p for m in runs for p in points(m)]

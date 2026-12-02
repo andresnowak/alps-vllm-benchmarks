@@ -78,6 +78,11 @@ class FrontierTests(unittest.TestCase):
         self.assertEqual(frontier.position("same", runs, "general")["verdict"], "moved the frontier")
         self.assertEqual(frontier.position("same", runs)["shapes"]["serve/random/1024/512/closed"]["judged"], True)
 
+    def test_uniform_routing_runs_have_their_own_frontier(self) -> None:
+        uniform = run("uniform", {"c16": (20.0, 9000.0)})
+        uniform["scenario"]["components"] = ["min-nodes-1", "routing-uniform"]
+        self.assertEqual(frontier.position("uniform", [BASE, uniform])["verdict"], "first run of this shape")
+
     def test_the_score_is_the_mean_of_the_staircase_and_bands_show_unmeasured_speeds(self) -> None:
         shape = frontier.position("base", [BASE])["shapes"][SHAPE]
         # 20-25: 1000, 25-50: 400, 50-100: 25 per GPU, over 80 tok/s per user.

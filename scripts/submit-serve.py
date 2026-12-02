@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 from scenario import resolve_scenario, select_nodes
-from script_utils import DEFAULT_MODEL_PROFILE
+from script_utils import DEFAULT_MODEL_PROFILE, UNIFORM_ROUTING, with_uniform_routing
 
 ROOT = Path(__file__).resolve().parents[1]
 SBATCH_SCRIPT = Path("sbatch/serve.sbatch")
@@ -114,6 +114,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # Resolve the allocation before asking Slurm to create the job.
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.benchmark_suite is not None:
+        scenario = with_uniform_routing(args.scenario, ROOT / args.benchmark_suite)
+        if scenario != args.scenario:
+            print(f"{args.benchmark_suite} sends random tokens only: adding {UNIFORM_ROUTING} (uniform simulated routing)")
+            args.scenario = scenario
     try:
         resolved = resolve_scenario(args.scenario, args.platform, args.model_profile)
         nodes = select_nodes(resolved, args.nodes)

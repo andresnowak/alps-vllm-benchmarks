@@ -635,6 +635,20 @@ For HBM bandwidth, SM and tensor-core activity and NVLink traffic, run a profili
 `+nsys+nsys-gpu-metrics`: Nsight Systems wraps the servers and records one 5 s window on the
 highest-load point. Idle nsys adds 7-9% TTFT, so compare speed only between runs without it.
 
+### Random tokens run with uniform routing
+
+Random token IDs are inputs a MoE router never saw, and it does not spread them out: it sends them
+to a few catch-all experts. On Chonk FP8 the busiest EP rank carries 1.46x the mean at EP4 and
+2.97x at EP16 on random tokens, against 1.07x and 1.28x on English web text (routing profile, job
+5506942). So a suite whose every point uses random tokens (`standard`, `pareto-*`, `poisson-*`,
+`long-context`) runs with the `routing-uniform` layer: vLLM's
+`VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random` replaces the router with uniform random top-k
+experts. `submit-serve.py` and the harness add it on their own; these runs are on their own
+frontier (`[uniform routing]` in the shape), apart from runs with the model's router. Suites with
+real text (`chat`, `agentic`, `agentx`, `standard-mixed`, `real-text-sources`, `multi-turn`,
+`rl-*`) and the routing profile keep the model's router. The generated text is meaningless; the
+lengths are fixed by `ignore_eos`, so the speed is not.
+
 ### Routing profile: which experts the tokens use (MoE models)
 
 `benchmarks/routing.tsv` times nothing. It records which experts each token goes to in every MoE

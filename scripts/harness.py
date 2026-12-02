@@ -39,6 +39,7 @@ from script_utils import (
     file_sha256,
     notes_folder,
     root_dir,
+    with_uniform_routing,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,7 +273,11 @@ def expand_sweep(proposal: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # Add a proposal, or its sweep runs; a sweep that is not valid is recorded and refused at check.
+# A random-token suite gets uniform routing, as submit-serve.py gives it, so the identity and the
+# duplicate check see the scenario that runs.
 def add_proposals(fields: dict[str, Any]) -> list[str]:
+    if fields.get("scenario") and fields.get("suite"):
+        fields = {**fields, "scenario": with_uniform_routing(fields["scenario"], ROOT / fields["suite"])}
     try:
         expanded = expand_sweep(fields)
     except ValueError as error:
