@@ -1,0 +1,11 @@
+{
+  "id": "routing-capture",
+  "description": "Return the top-k experts of every token in every MoE layer with each completion (enable-return-routed-experts), for the routing suite (benchmarks/routing.tsv). Metrics only: experts do not move. vLLM needs the prefix cache for it (each request gets its own cache_salt, so nothing is reused) and refuses it with PP > 1 and with PD connectors. On Chonk DP4/EP4 it cost no measurable throughput (job 5506622).",
+  "server": {
+    "enable-return-routed-experts": true,
+    "enable-prefix-caching": true
+  },
+  "features": {
+    "routing_capture": true
+  }
+}

@@ -345,6 +345,13 @@ def select_nodes(resolved: dict[str, Any], requested: int | None = None) -> int:
 # Validate settings tied to the selected communication backend.
 def validate_server(resolved: dict[str, Any], environment: dict[str, str]) -> None:
     server = resolved["server"]
+    # vLLM refuses routed-expert capture (routing-capture layer) with pipeline parallelism and
+    # KV connectors, and only after loading the model; fail here instead.
+    if server.get("enable-return-routed-experts"):
+        if resolved.get("mode", "single") == "disaggregated":
+            raise ValueError("routed-expert capture does not work with disaggregated PD")
+        if int(resolved["topology"].get("pipeline_parallel_size", 1)) > 1:
+            raise ValueError("routed-expert capture does not work with pipeline parallelism (PP > 1)")
     backend = str(server["all2all-backend"])
     if backend.startswith("deepep_"):
         required = {

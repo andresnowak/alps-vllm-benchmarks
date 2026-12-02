@@ -33,6 +33,7 @@ First choose what you want to measure, then the scenario (model and layout layer
 | `real-text-sources.tsv` | 16 in flight | The same shapes on each text source (web EN/DE/FR/ZH, code, math, chat), to see how much the source changes speed |
 | `multi-turn.tsv` | 1 to 64 clients | Normal chat: shared prefix, growing history, prefix cache |
 | `long-context.tsv` | 8 in flight | 32K, 128K and 256K prompts with 128 tokens out: long-context prefill and KV capacity (needs `+context-256k` for 256K) |
+| `routing.tsv` (with `+routing-capture`, MoE only) | data, not timed | Which experts each token uses, per source, prefill and decode apart: hot experts, rank imbalance for every EP size, all-to-all fan-out, what EPLB would gain. Run once per model and weights before choosing an EP layout |
 
 The `-c64`, `-c128` and `-c1024` variants of the Pareto sweeps add higher concurrency points.
 

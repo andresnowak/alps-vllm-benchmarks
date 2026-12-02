@@ -37,6 +37,8 @@ from script_utils import (
 )
 import agentx
 import multi_turn
+import routing
+import routing_analysis
 import server_metrics
 from failures import classify
 from validity import point_validity, run_validity
@@ -144,6 +146,10 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 agentx.parse_row(row, point, line)
                 points.append(point)
                 continue
+            if driver == routing.DRIVER:
+                routing.parse_row(row, point, line)
+                points.append(point)
+                continue
             if driver == multi_turn.DRIVER:
                 multi_turn.parse_row(row, point, line)
             elif driver:
@@ -215,6 +221,9 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
             points.append(point)
     if not points:
         raise ValueError("suite contains no benchmark points")
+    # A routing suite collects data and times nothing, so it does not mix with timed points.
+    if len({point.get("driver") == routing.DRIVER for point in points}) > 1:
+        raise ValueError("routing points cannot share a suite with timed points")
     return points
 
 
@@ -246,8 +255,10 @@ def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[st
     return [
         point["name"]
         for point in points
-        if point.get("driver")
-        or (point.get("dataset", RANDOM_DATASET) != RANDOM_DATASET and not raw_text(point["dataset"]))
+        # Routing points send raw /v1/completions requests, whatever the prompt file.
+        if point.get("driver") != routing.DRIVER
+        and (point.get("driver")
+             or (point.get("dataset", RANDOM_DATASET) != RANDOM_DATASET and not raw_text(point["dataset"])))
     ]
 
 
@@ -865,6 +876,73 @@ def archive_reproduction_bundle(
     }
 
 
+# Record a failed run in its manifest: the error and its failure class.
+def record_failure(manifest: dict[str, Any], output_dir: Path, stage: str, error: BaseException) -> None:
+    log_status(f"benchmark run {manifest['run_id']}: failed; error={error!r}")
+    if manifest["warmup"]["status"] == "running":
+        manifest["warmup"]["status"] = "failed"
+    manifest["status"] = "failed"
+    manifest["error"] = repr(error)
+    manifest["error_class"] = classify(stage, [("benchmark.py", repr(error))])
+    manifest["artifacts"] = artifact_inventory(output_dir)
+    atomic_json(output_dir / "manifest.json", manifest)
+
+
+# A routing suite (routing.py): capture the experts of every token of every point instead of
+# timing requests. The raw routes go to $ROUTING_RAW_ROOT (they are large); the record keeps the
+# expert counts (routing/counts.npz) and the analysis of each point and phase.
+def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], manifest: dict[str, Any],
+                    output_dir: Path) -> None:
+    import numpy as np
+
+    run_id = manifest["run_id"]
+    raw_dir = routing.raw_root() / run_id
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    experts = routing.expert_count(Path(args.model))
+    tables = {}
+    manifest["warmup"]["status"] = "not-run"
+    manifest["stages"]["measurement_started_at"] = utc_now()
+    for index, point in enumerate(points, start=1):
+        label = f"routing {index}/{len(points)} {point['name']}"
+        log_status(f"{label}: starting; dataset={point['dataset']} in={point['input_len']} "
+                   f"out={point['output_len']} prompts={point['prompts']}")
+        if point["dataset"] == RANDOM_DATASET:
+            prompts = routing.random_prompts(args.model, point["prompts"], point["input_len"])
+        else:
+            prompts = routing.text_prompts(dataset_file(args.dataset_dir, point), point["prompts"])
+        record = routing.capture(args.base_url, args.served_model_name, prompts, point, run_id)
+        raw_file = raw_dir / f"{point['name']}.npz"
+        np.savez_compressed(raw_file, **record)
+        summary = {}
+        for phase in routing.PHASES:
+            routes = record[phase]
+            counts = routing_analysis.expert_counts(routes, experts)
+            summary[phase] = routing_analysis.summarize(
+                routes, counts, record[f"{phase}_lengths"], record["moe_layers"], phase)
+            if routes.shape[0]:
+                tables[f"{point['name']}.{phase}"] = counts
+        manifest["points"].append({
+            **point, "moe_layers": record["moe_layers"].tolist(),
+            "raw": routing.RAW | {"path": f"{run_id}/{raw_file.name}", "sha256": file_sha256(raw_file)},
+            "routing": summary,
+        })
+        atomic_json(output_dir / "manifest.json", manifest)
+        log_status(f"{label}: complete; prefill tokens={summary['prefill']['tokens']} "
+                   f"decode tokens={summary['decode']['tokens']}")
+    manifest["stages"]["measurement_completed_at"] = utc_now()
+    (output_dir / "routing").mkdir()
+    np.savez_compressed(output_dir / "routing/counts.npz", **tables)
+    manifest["routing"] = {
+        "experts": experts, "placement": "linear",
+        # How far apart the datasets route, prefill and decode apart.
+        "distances": {phase: routing_analysis.distances(
+            {name.removesuffix(f".{phase}"): table for name, table in tables.items() if name.endswith(f".{phase}")})
+            for phase in routing.PHASES},
+    }
+    manifest["jit_cache_publication"], manifest["jit_cache_publication_command"] = (
+        publish_jit_cache_after_warmup(args.logdir.resolve()))
+
+
 # Parse benchmark execution and provenance options.
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -1191,6 +1269,15 @@ def main() -> int:
         f"warmup_passes=1 measurement_passes={passes}"
     )
 
+    if points[0].get("driver") == routing.DRIVER:
+        try:
+            collect_routing(args, points, manifest, output_dir)
+        except BaseException as error:
+            record_failure(manifest, output_dir, "collect", error)
+            raise
+        complete(manifest, output_dir, experiment_fingerprint)
+        return 0
+
     summary: list[dict[str, Any]] = []
     bencher: dict[str, dict[str, dict[str, float]]] = {}
     stage = "warmup"
@@ -1435,14 +1522,7 @@ def main() -> int:
         atomic_json(output_dir / "manifest.json", manifest)
         log_status("metric aggregation: complete")
     except BaseException as error:
-        log_status(f"benchmark run {run_id}: failed; error={error!r}")
-        if manifest["warmup"]["status"] == "running":
-            manifest["warmup"]["status"] = "failed"
-        manifest["status"] = "failed"
-        manifest["error"] = repr(error)
-        manifest["error_class"] = classify(stage, [("benchmark.py", repr(error))])
-        manifest["artifacts"] = artifact_inventory(output_dir)
-        atomic_json(output_dir / "manifest.json", manifest)
+        record_failure(manifest, output_dir, stage, error)
         raise
 
     with (output_dir / "summary.tsv").open("w", newline="") as stream:
@@ -1453,6 +1533,13 @@ def main() -> int:
         writer.writeheader()
         writer.writerows(summary)
     atomic_json(output_dir / "bencher.json", bencher)
+    complete(manifest, output_dir, experiment_fingerprint)
+    log_status(f"validity: {manifest['validity']['status']}")
+    return 0
+
+
+# Mark the run complete: artifact inventory, record fingerprint, completion time, stage seconds.
+def complete(manifest: dict[str, Any], output_dir: Path, experiment_fingerprint: str) -> None:
     manifest["artifacts"] = artifact_inventory(output_dir)
     manifest["record_fingerprint"] = canonical_sha256(
         {
@@ -1464,12 +1551,10 @@ def main() -> int:
     manifest["completed_at"] = manifest["stages"]["completed_at"] = utc_now()
     manifest["stage_seconds"] = stage_seconds(manifest["stages"])
     atomic_json(output_dir / "manifest.json", manifest)
-    log_status(f"benchmark run {run_id}: complete; results={output_dir}")
+    log_status(f"benchmark run {manifest['run_id']}: complete; results={output_dir}")
     log_status(f"experiment fingerprint: {experiment_fingerprint}")
-    log_status(f"setup fingerprint: {setup_fingerprint}")
-    log_status(f"validity: {manifest['validity']['status']}")
+    log_status(f"setup fingerprint: {manifest['setup_fingerprint']}")
     log_status(f"record fingerprint: {manifest['record_fingerprint']}")
-    return 0
 
 
 if __name__ == "__main__":

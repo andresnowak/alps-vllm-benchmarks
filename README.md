@@ -594,6 +594,39 @@ raw/<point>/repetition-<n>.json  Original vLLM result for each measured repetiti
 warmup/<point>.json              Unmeasured full-suite warmup result for each point
 ```
 
+### Routing profile: which experts the tokens use (MoE models)
+
+`benchmarks/routing.tsv` times nothing. It records which experts each token goes to in every MoE
+layer, to understand the model before choosing an expert-parallel layout. Its points set
+`driver=routing` (`scripts/routing.py`): each sends `prompts` prompts of one dataset as
+non-streamed `/v1/completions` requests. Every dataset runs on its own: random tokens, the seven
+real-text sources (web EN/DE/FR/ZH, code, math, chat) and mixed. Prefill points ask for 1 output
+token; decode points ask for 256 at temperature 0, so the output tokens give the decode routing.
+
+```bash
+./scripts/submit-serve.py --model-profile chonk-fp8 --scenario min-nodes-1+moe-triton+routing-capture \
+  --benchmark-suite benchmarks/routing.tsv
+```
+
+- The `routing-capture` layer turns on vLLM's `enable-return-routed-experts` (with the prefix
+  cache, which it needs; each request has its own `cache_salt`). Experts do not move: this is not
+  EPLB. vLLM refuses it with pipeline parallelism and with PD, so use a DP/EP layout; the scenario
+  resolver stops such a combination before submission.
+- Routing depends on the weights and the tokens, not on the layout, so one run per model, weights
+  and dataset covers every EP size. Per-token routing is not bit-exact across DP ranks and batches
+  (near-tied router scores), but the per-layer expert counts agree within 0.1%.
+- The manifest records, per point and phase (`scripts/routing_analysis.py`): the hottest experts
+  per layer; for every EP size, the busiest rank against the mean rank summed over layers (the
+  factor on the MoE part of a step) for the whole profile and for single steps (decode batches of 8
+  to 256 tokens, prefill chunks of 2,048 and 8,192 tokens, P50/P90/P99); the EP ranks a token
+  reaches (all-to-all fan-out); and the factor after vLLM's EPLB placement with 0, 16 and 32
+  redundant experts. `routing.distances` compares the datasets (Jensen-Shannon divergence of the
+  expert counts). Placement is vLLM's default: rank r holds a contiguous block of experts.
+- `routing/counts.npz` holds the tokens per (layer, expert) of every point and phase. The raw
+  routes (about 100 MB per point) go to `$ROUTING_RAW_ROOT/<run id>/`, by default
+  `/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/routing-raw`; the manifest stores the path
+  relative to that root.
+
 ## Persistent JIT cache
 
 Compiler hot paths stay in container-local `/tmp`. Benchmark jobs run the full-suite warmup, then
