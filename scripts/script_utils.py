@@ -82,3 +82,8 @@ def distribution_versions(names: Iterable[str]) -> dict[str, str | None]:
         except importlib.metadata.PackageNotFoundError:
             versions[name] = None
     return versions
+
+
+# The notes folder of a run, relative to a root that can move (manifest "notes"): $NOTES_ROOT/<path>,
+# or <repository>/notes/<path> when NOTES_ROOT is unset (notes/README.md).
+NOTES = {"root_env": "NOTES_ROOT", "default_root": "notes"}

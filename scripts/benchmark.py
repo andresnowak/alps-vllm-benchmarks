@@ -33,6 +33,7 @@ from script_utils import (
     atomic_json,
     canonical_sha256,
     file_sha256,
+    NOTES,
 )
 import agentx
 import multi_turn
@@ -1137,6 +1138,9 @@ def main() -> int:
         "experiment_identity": experiment_identity,
         "setup_fingerprint": setup_fingerprint,
         "harness": harness,
+        # Where agents write their notes on this run: $NOTES_ROOT/<path>, or <repository>/notes/<path>
+        # when NOTES_ROOT is unset (notes/README.md). Relative, so the notes can move.
+        "notes": NOTES | {"path": run_id},
         # Exported by serve.sbatch; absent when benchmark.py runs on its own.
         "stages": {
             "job_started_at": os.getenv("JOB_STARTED_AT"),

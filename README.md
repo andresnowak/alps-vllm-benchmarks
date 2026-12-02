@@ -103,6 +103,7 @@ uenv's packages are read-only; the status file records the skip.
 | `tools/vllm-multi-turn/` | vLLM's multi-turn chat benchmark, vendored for multi-turn suite points |
 | `scripts/client-env.sh` | Installs benchmark clients (AgentX) with uv into a RAM-backed environment at run time |
 | `results/` | Versionable benchmark records |
+| `notes/` | Agent notes on each run, one folder per run id (`notes/README.md`) |
 | `logs/` | Ignored Slurm, server, smoke, and cache logs |
 | `tools/install-bencher.sh` | Pinned repository-local Bencher CLI installer |
 | `tools/build-uccl-overlay.sh` | Builds the pinned UCCL-EP runtime overlay for the CUDA image |
@@ -650,6 +651,9 @@ benchmark commands, cache status, and result hashes. It also records:
 - `harness`: the SHA-256 of each serving-path file (`serve.sbatch`, the workers, `pd-proxy.py`,
   the Mooncake proxy, `scenario.py`) and `PD_PROXY_WORKERS`, so a run shows which proxy it used
   even from an uncommitted tree.
+- `notes`: where agents write their notes on the run, relative to a root that can move:
+  `$NOTES_ROOT/<path>`, or `notes/<path>` in this repository when `NOTES_ROOT` is unset. `path`
+  is the run id; see `notes/README.md`.
 - `stages` and `stage_seconds`: job start, server ready, benchmark start, warmup end, measurement
   start and end, and completion, with the seconds of startup, smoke and cache, warmup and
   measurement.

@@ -56,6 +56,9 @@ The `-c64`, `-c128` and `-c1024` variants of the Pareto sweeps add higher concur
 - Compare per GPU, or at equal GPUs, within the serving targets (TTFT < 1 s, mean and P99 ITL < 50 ms). A bigger layout can win on total throughput only because it has more GPUs, while a smaller one could be copied behind a load balancer.
 - Check that the harness is not the limit before you compare: one PD proxy process capped every PD setup near 13k output tok/s until the proxy ran several processes (`scripts/pd-proxy.py`).
 
+## Agent notes
+- Write what you learn from a run to its notes folder, not to the scratchpad: `$NOTES_ROOT/<notes.path>`, or `notes/<notes.path>` in this repository when `NOTES_ROOT` is unset (`notes.path` in the run's `manifest.json` is the run id).
+- One `NOTES.md` per run, with timestamped entries: question and parent run, what you looked at (with paths), analysis (bottleneck and numbers against the peaks), verdict, next run. `notes/README.md` has the details.
 
 ## References
 - https://vllm.ai/
