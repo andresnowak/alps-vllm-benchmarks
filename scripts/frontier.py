@@ -6,7 +6,7 @@ the numbers are settings (loop_config.py). P99 ITL comes from the raw vllm bench
 TPOT, a per-request average that hides ITL spikes, stands in only where a client reports no ITL
 (run 5504917 conc-c16: P99 TPOT 26 ms, P99 ITL 102 ms).
 
-usage: frontier.py RUN_ID [--target general|chat|agentic|rl]   (prints the run's position as JSON)
+usage: frontier.py RUN_ID [--target general|chat|agentic|rl|eval]   (prints the run's position as JSON)
 """
 
 from __future__ import annotations
@@ -64,7 +64,9 @@ def p99_itl(manifest: dict[str, Any], point: dict[str, Any]) -> float | None:
 # The run's points within the targets: per-user speed, output per GPU, and where they came from.
 # An RL rollout point (driver rollout) has no latency target: its speed is that of its slowest
 # rollouts (1000 / P99 TPOT), which sets how long the step's tail runs and how stale the samples
-# get, and its output per GPU is over the whole step, tail included.
+# get, and its output per GPU is over the whole step, tail included. A pretraining-eval point
+# (driver eval) is batch work too, mostly prompt tokens: it counts input and output tokens per GPU
+# over the pass, against the speed of its slowest generations (they finish the pass).
 def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     gpus = manifest["topology"]["nodes"] * manifest["topology"]["gpus_per_node"]
     config = settings()
@@ -74,7 +76,7 @@ def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         # Prefill-only points (one output token) have no per-user speed.
         if not mean or (point.get("validity") or {}).get("status") == "invalid" or not mean.get("mean_tpot_ms"):
             continue
-        if point.get("driver") == "rollout":
+        if point.get("driver") in ("rollout", "eval"):
             user = 1000.0 / mean["p99_tpot_ms"]
         else:
             itl = p99_itl(manifest, point)
@@ -83,7 +85,7 @@ def points(manifest: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             user = 1000.0 / mean["mean_tpot_ms"]
         found.append({"run_id": manifest["run_id"], "point": point["name"], "gpus": gpus, "shape": shape(point, manifest),
-                      "user": user, "per_gpu": mean["output_throughput"] / gpus})
+                      "user": user, "per_gpu": mean["total_token_throughput" if point.get("driver") == "eval" else "output_throughput"] / gpus})
     return found
 
 

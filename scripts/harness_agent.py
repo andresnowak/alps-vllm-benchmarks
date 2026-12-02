@@ -33,7 +33,7 @@ PI_TOOLS = "read,grep,find,ls"
 MAX_TURNS = 80
 TIMEOUT = 1800
 KINDS = ("benchmark", "layer", "kernel")
-TARGETS = ("general", "chat", "agentic", "rl")
+TARGETS = ("general", "chat", "agentic", "rl", "eval")
 PROPOSAL = {"target": TARGETS, "model_profile": str, "scenario": str, "suite": str, "hypothesis": str, "kind": KINDS}
 
 

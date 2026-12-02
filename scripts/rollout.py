@@ -59,7 +59,8 @@ def check(point: dict[str, Any], build: dict[str, Any]) -> None:
 
 # The next `count` unused rows of the file, and the index of the first.
 def take(path: Path, count: int) -> tuple[list[dict[str, Any]], int]:
-    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    # Split at newlines only: splitlines() also splits at U+2028 and friends inside the prompts.
+    rows = [json.loads(line) for line in path.read_text().split("\n") if line]
     start = _used.get(path, 0)
     if start + count > len(rows):
         raise ValueError(f"{path.name} has {len(rows) - start} unused rows left, not {count}; build it with more --groups")

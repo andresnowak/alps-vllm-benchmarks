@@ -45,6 +45,14 @@ chained steps).
 - Prefix caching is essential (a shared 5K system prompt and a growing history): report the hit
   rate.
 
+**eval** (`eval`): a share of a real pretraining-eval pass (lm-evaluation-harness on
+/v1/completions): 97% log-likelihood scoring (prefill with prompt log-probabilities), plus GSM8K,
+MATH and code generations. Batch work (the draft's LOGPR and batch mode): no TTFT target.
+- Primary: the time of the pass, as tokens per GPU-second over it (mostly prompt tokens), so throughput here is what matters.
+- Second: which stream finishes last (MATH's long generations, or the scoring streams).
+- The answer choices of a question share their context and a task shares its few-shot block:
+  watch the prefix cache hit rate and the step budget (`max-num-batched-tokens`).
+
 For every target:
 - The engine limits come first: sweep `max-num-seqs` and `max-num-batched-tokens` (per role in
   PD) on each new layout or workload before you judge the layout. A layout tested at one value

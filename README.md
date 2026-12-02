@@ -588,6 +588,24 @@ B=min-nodes-1+seqs-256+moe-triton+steps-16384+prefix-caching+chat-template-plain
 ./scripts/submit-serve.py --model-profile chonk-fp8 --scenario $B+context-64k --nodes 1 --benchmark-suite benchmarks/agentic.tsv
 ```
 
+### Pretraining evals: a share of a real eval pass
+
+`benchmarks/eval.tsv` replays the pretraining evals as lm-evaluation-harness sends them to a vLLM
+server (`local-completions`, `/v1/completions`, no streaming): log-likelihood scoring (context plus
+one answer choice per request, `echo` with prompt log-probabilities, one generated token), greedy
+and sampled generation (GSM8K, MATH, HumanEval, MBPP) and Uncheatable bits per byte. The requests
+come from one real pass, fixed as the reference: Megachonk 114200 EMA-10 alpha 0.01 (392,120
+requests: 97% scoring, about 144M prompt tokens, 2.27M generated). `scripts/make-eval-requests.py`
+builds `datasets/eval-megachonk-114200-ema10-alpha0p01.jsonl` from that pass's saved samples (text,
+so it serves any model; generations keep the token counts they had).
+
+Its points set `driver=eval` (`scripts/eval_replay.py`): one stream per harness process (English
+0/5/10-shot, multilingual, GSM8K, MATH, code, Uncheatable), `concurrency` requests in flight per
+stream (the harness uses 32), longest prompts first, and `share` of each task's questions (0.1:
+38,607 requests), the same ones every run; a generation produces exactly its reference length. It is
+batch work: the frontier counts input and output tokens per GPU over the pass, against the speed of
+the slowest generations, which finish it. The record keeps each stream's time.
+
 ### RL rollouts: one training step's generation
 
 `benchmarks/rl-coding.tsv` and `benchmarks/rl-reasoning.tsv` replay the generation of a GRPO-style

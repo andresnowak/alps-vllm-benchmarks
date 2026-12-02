@@ -41,6 +41,7 @@ import multi_turn
 import profiling
 import routing
 import routing_analysis
+import eval_replay
 import rollout
 import server_metrics
 from failures import classify
@@ -157,8 +158,8 @@ def load_suite(path: Path) -> list[dict[str, Any]]:
                 routing.parse_row(row, point, line)
                 points.append(point)
                 continue
-            if driver == rollout.DRIVER:
-                rollout.parse_row(row, point, line)
+            if driver in (rollout.DRIVER, eval_replay.DRIVER):
+                (rollout if driver == rollout.DRIVER else eval_replay).parse_row(row, point, line)
                 points.append(point)
                 continue
             if driver == multi_turn.DRIVER:
@@ -248,8 +249,8 @@ def chat_only_points(points: list[dict[str, Any]], dataset_dir: Path) -> list[st
     return [
         point["name"]
         for point in points
-        # Routing points send raw /v1/completions requests, whatever the prompt file.
-        if point.get("driver") != routing.DRIVER
+        # Routing and eval points send raw /v1/completions requests, whatever the prompt file.
+        if point.get("driver") not in (routing.DRIVER, eval_replay.DRIVER)
         and ((point.get("driver") and point.get("driver") != rollout.DRIVER)
              or (point.get("dataset", RANDOM_DATASET) != RANDOM_DATASET and not raw_text(point["dataset"])))
     ]
@@ -262,6 +263,12 @@ def resolve_datasets(points: list[dict[str, Any]], dataset_dir: Path) -> dict[st
         if point.get("driver") == agentx.DRIVER:
             # AgentX downloads its public dataset itself; the name pins the version.
             records[point["name"]] = {"public_dataset": point["dataset"]}
+            continue
+        if point.get("driver") == eval_replay.DRIVER:
+            path = eval_replay.requests_file(dataset_dir, point)
+            if not path.is_file():
+                raise ValueError(f"{point['name']}: {path} is missing")
+            records[point["name"]] = {"file": path.name, "sha256": file_sha256(path), "build": eval_replay.build_info(dataset_dir, point)}
             continue
         if point.get("driver") == rollout.DRIVER:
             path = rollout.rollout_file(dataset_dir, point)
@@ -306,6 +313,8 @@ def kv_cache_tokens(logdir: Path) -> dict[str, dict[str, int]]:
 
 # Replace the statistical measurement volume with the point's explicit warmup volume.
 def make_warmup_point(point: dict[str, Any]) -> dict[str, Any]:
+    if point.get("driver") == eval_replay.DRIVER:
+        return {**point, "warmup": True}  # its own share, from the other end of the questions
     return {
         **point,
         "measurement_prompts": point["prompts"],
@@ -1000,6 +1009,16 @@ def run_point(args: argparse.Namespace, point: dict[str, Any], raw_file: Path, l
         out = raw_file.with_suffix("")
         result, tokens, command = run_agentx(args, point, out, duration=duration, label=label)
         return result, tokens, command, agentx.per_user(out), out / agentx.RESULT_FILE
+    if point.get("driver") == eval_replay.DRIVER:
+        warmup = bool(point.get("warmup"))
+        log_status(f"{label}: starting; eval share={point['warmup_share' if warmup else 'share']} "
+                   f"concurrency={point['concurrency']} per stream dataset={point['dataset']}")
+        command = eval_replay.command(point, python=sys.executable, path=eval_replay.requests_file(args.dataset_dir, point),
+                                      base_url=args.base_url, model=args.served_model_name, result_file=raw_file,
+                                      warmup=warmup, timeout=args.multi_turn_request_timeout)
+        run_with_heartbeat(command, label)
+        result, tokens = eval_replay.load_result(raw_file, point)
+        return result, tokens, command, {"streams": result["streams"]}, raw_file
     if point.get("driver") == rollout.DRIVER:
         log_status(f"{label}: starting; rollouts={point['prompts']} concurrency={point['concurrency']} dataset={point['dataset']}")
         result, tokens, command, extra = run_rollout(args, point, raw_file, label=bench_label,
@@ -1075,7 +1094,7 @@ def parse_args() -> argparse.Namespace:
         "--multi-turn-request-timeout",
         type=int,
         default=1800,
-        help="seconds one multi-turn request may take before the tool gives up",
+        help="seconds one multi-turn or eval request may take before the client gives up",
     )
     args = parser.parse_args()
     if args.repetitions < 1:
