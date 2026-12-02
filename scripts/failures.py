@@ -23,6 +23,8 @@ RULES: list[tuple[str, bool, re.Pattern[str]]] = [
     ("connection-reset", True, re.compile(
         r"Connection reset by peer|ServerDisconnectedError|RemoteProtocolError")),
     ("token-mismatch", False, re.compile(r"input length mismatch|differs from the server's count")),
+    # The container image did not mount from Ritom in time (job 5508936); the server never started.
+    ("container-start", True, re.compile(r"pyxis: container start failed|Failed to mount: .*too slow")),
     ("server-exited", False, re.compile(r"exited before .* readiness")),
     ("server-not-ready", True, re.compile(r"did not become ready")),
     ("communication-error", True, re.compile(r"NCCL error|ncclInternalError|ncclSystemError")),

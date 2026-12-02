@@ -26,6 +26,13 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(error["type"], "gpu-out-of-memory")
         self.assertEqual(error["evidence"], "ValueError: No available memory for the cache blocks. Try increasing")
 
+    def test_a_container_that_did_not_start_is_retried(self) -> None:
+        err = ("error: pyxis: container start failed with error code: 1\n"
+               "error: pyxis:     [ERROR] Failed to mount: /ritom/x.sqsh after 6 attempts, the filesystem seems to be too slow/\n")
+        error = classify("readiness", [("job-event", "a serving or proxy step exited before prefill instance readiness"),
+                                       ("serve.err", err)])
+        self.assertEqual((error["type"], error["retriable"]), ("container-start", True))
+
     def test_unknown_errors_fall_back_to_the_last_python_error(self) -> None:
         error = classify("smoke", [("x.log", "Traceback\nKeyError: 'a'\nOSError: disk full\n")])
         self.assertEqual((error["type"], error["evidence"]), ("python-error", "OSError: disk full"))
