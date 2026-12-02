@@ -63,6 +63,19 @@ async def get_prefiller_info(prefill_clients: list, ready: asyncio.Event):
     print("All prefiller instances are ready.")
 
 
+# alps-vllm-benchmarks: the vLLM API server (uvicorn) closes a keep-alive
+# connection after 5 s idle, and httpx kept idle connections for 5 s too. So the
+# proxy sometimes sent a request on a connection that the server was closing, and
+# the request failed with httpx.ReadError (2-6 of 512 requests at 256 in flight).
+# The proxy now drops idle connections first, and resends a decode request once
+# when its connection breaks before the response headers come.
+CLIENT_LIMITS = httpx.Limits(
+    max_connections=None, max_keepalive_connections=None, keepalive_expiry=2.0
+)
+DECODE_ATTEMPTS = 2
+BROKEN_CONNECTION_ERRORS = (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager to handle startup and shutdown events."""
@@ -80,10 +93,7 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=url,
-                    limits=httpx.Limits(
-                        max_connections=None,
-                        max_keepalive_connections=None,
-                    ),
+                    limits=CLIENT_LIMITS,
                 ),
                 "url": url,
                 "bootstrap_addr": make_http_path(hostname, bootstrap_port or 8998),
@@ -100,10 +110,7 @@ async def lifespan(app: FastAPI):
                 "client": httpx.AsyncClient(
                     timeout=None,
                     base_url=url,
-                    limits=httpx.Limits(
-                        max_connections=None,
-                        max_keepalive_connections=None,
-                    ),
+                    limits=CLIENT_LIMITS,
                 ),
             }
         )
@@ -334,8 +341,14 @@ async def open_decode_stream(
     }
 
     client = decode_client_info["client"]
-    request = client.build_request("POST", endpoint, json=req_data, headers=headers)
-    return await client.send(request, stream=True)
+    for attempt in range(1, DECODE_ATTEMPTS + 1):
+        request = client.build_request("POST", endpoint, json=req_data, headers=headers)
+        try:
+            return await client.send(request, stream=True)
+        except BROKEN_CONNECTION_ERRORS as e:
+            print(f"Decode attempt {attempt}/{DECODE_ATTEMPTS} failed: {e!r}", flush=True)
+            if attempt == DECODE_ATTEMPTS:
+                raise
 
 
 async def _handle_completions(api: str, request: Request):
