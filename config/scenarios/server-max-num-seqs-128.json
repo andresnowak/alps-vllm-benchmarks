@@ -1,0 +1,7 @@
+{
+  "id": "server-max-num-seqs-128",
+  "description": "Sweep layer: max-num-seqs 128 for the server. Written by the harness for a sweep proposal.",
+  "server": {
+    "max-num-seqs": 128
+  }
+}

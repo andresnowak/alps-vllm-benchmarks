@@ -1,0 +1,9 @@
+{
+  "id": "gpu-mem-92",
+  "description": "Set single-server GPU memory utilization to 0.92 to add KV headroom without lowering the sequence cap. The cap-128 RL coding run e0004 (job 5514003) preserved g32 throughput but reached 100% KV and recorded 79 g64 preemptions at 0.88.",
+  "server": {
+    "gpu-memory-utilization": 0.92
+  },
+  "role_server": {},
+  "environment": {}
+}
