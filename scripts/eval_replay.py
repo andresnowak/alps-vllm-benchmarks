@@ -34,6 +34,7 @@ from typing import Any
 DRIVER = "eval"
 SEED = 1234  # the harness's seed; HumanEval sample j gets SEED + j
 RANGE = 10_000
+ATTEMPTS = 3  # per request, for connection errors only (keep-alive races); the work is deterministic
 
 
 def parse_row(row: dict[str, str], point: dict[str, Any], line: int) -> None:
@@ -67,7 +68,7 @@ def command(point: dict[str, Any], *, python: str, path: Path, base_url: str, mo
 def load_result(result_file: Path, point: dict[str, Any]) -> tuple[dict[str, Any], int]:
     result = json.loads(result_file.read_text())
     if result["failed"] or not result["completed"]:
-        raise RuntimeError(f"{point['name']}: completed={result['completed']}, failed={result['failed']} "
+        raise RuntimeError(f"{point['name']}: completed={result['completed']}/{result['planned']}, failed={result['failed']} "
                            f"(first error: {result.get('first_error')})")
     return result, result["total_input_tokens"]
 
@@ -84,6 +85,20 @@ def chosen(lines: list[dict[str, Any]], share: float, warmup: bool) -> list[dict
         if (bucket >= RANGE * (1 - share)) if warmup else (bucket < RANGE * share):
             picked.append(line)
     return picked
+
+
+# One POST with retries on connection errors: (status, body, retries).
+async def post(session: Any, url: str, body: dict[str, Any]) -> tuple[int, Any, int]:
+    import aiohttp
+
+    for attempt in range(ATTEMPTS):
+        try:
+            async with session.post(url, json=body) as response:
+                return response.status, await response.json(content_type=None), attempt
+        except aiohttp.ClientConnectionError:
+            if attempt == ATTEMPTS - 1:
+                raise
+    raise AssertionError("unreachable")
 
 
 # The HTTP requests of a question, as the harness sends them.
@@ -114,15 +129,17 @@ async def replay(args: argparse.Namespace) -> dict[str, Any]:
         queue.sort(key=lambda item: len(item[1]["prompt"]), reverse=True)  # longest first, as the harness
     records: list[dict[str, Any]] = []
     errors: list[str] = []
+    retries = 0
     url = f"{args.base_url.rstrip('/')}/v1/completions"
 
     async def send(session: aiohttp.ClientSession, stream: str, kind: str, body: dict[str, Any], planned: int | None) -> None:
+        nonlocal retries
         start = time.monotonic()
         try:
-            async with session.post(url, json=body) as response:
-                data = await response.json(content_type=None)
-            if response.status != 200:
-                raise RuntimeError(f"HTTP {response.status}: {str(data)[:300]}")
+            status, data, tries = await post(session, url, body)
+            retries += tries
+            if status != 200:
+                raise RuntimeError(f"HTTP {status}: {str(data)[:300]}")
             usage = data["usage"]
             if planned is not None and usage["completion_tokens"] != planned:
                 raise RuntimeError(f"generated {usage['completion_tokens']} tokens, planned {planned}")
@@ -146,12 +163,12 @@ async def replay(args: argparse.Namespace) -> dict[str, Any]:
     connector = aiohttp.TCPConnector(limit=args.concurrency * len(streams))
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         await asyncio.gather(*(run_stream(session, s, q) for s, q in streams.items()))
-    return summarize(records, errors, sum(len(q) for q in streams.values()))
+    return {**summarize(records, errors, sum(len(q) for q in streams.values())), "retries": retries}
 
 
 def summarize(records: list[dict[str, Any]], errors: list[str], planned: int) -> dict[str, Any]:
     if not records:
-        return {"completed": 0, "failed": len(errors) or planned, "first_error": errors[0] if errors else None}
+        return {"completed": 0, "failed": len(errors) or planned, "planned": planned, "first_error": errors[0] if errors else None}
     duration = max(r["end"] for r in records) - min(r["start"] for r in records)
     inputs, outputs = sum(r["prompt_tokens"] for r in records), sum(r["completion_tokens"] for r in records)
     latency = lambda r: (r["end"] - r["start"]) * 1000
@@ -186,7 +203,7 @@ def main() -> int:
     result = asyncio.run(replay(args))
     Path(args.result).write_text(json.dumps(result, indent=1) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "streams"}), flush=True)
-    return 0 if result["completed"] and not result["failed"] else 1
+    return 0  # load_result judges the pass, so a failed request is classified (and retried) as one
 
 
 if __name__ == "__main__":

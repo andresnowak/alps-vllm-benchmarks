@@ -55,10 +55,10 @@ class EvalReplayTests(unittest.TestCase):
         self.assertEqual((result["duration"], result["total_input_tokens"], result["mean_ttft_ms"], result["mean_tpot_ms"]),
                          (2.0, 150, 500.0, 20.0))
         self.assertEqual(result["streams"]["b"]["elapsed_s"], 2.0)
-        with self.assertRaisesRegex(RuntimeError, "failed=1"):
+        with self.assertRaisesRegex(RuntimeError, "completed=1/2, failed=1"):
             path = ROOT / "tests" / "_eval_result.json"
             try:
-                path.write_text('{"completed": 1, "failed": 1, "first_error": "x"}')
+                path.write_text('{"completed": 1, "failed": 1, "planned": 2, "first_error": "x"}')
                 eval_replay.load_result(path, {"name": "eval-c8"})
             finally:
                 path.unlink(missing_ok=True)
