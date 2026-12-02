@@ -116,6 +116,16 @@ class UniformRoutingTests(Base):
             self.assertEqual(harness.with_uniform_routing("min-nodes-1", suites / real), "min-nodes-1", real)
         self.assertEqual(harness.with_uniform_routing("x+routing-uniform", suites / "standard.tsv"), "x+routing-uniform")
 
+    def test_eplb_is_judged_on_real_routing_not_on_random_tokens(self) -> None:
+        # Random-token suites run with uniform simulated routing: perfectly balanced, so EPLB can only cost.
+        record = {"id": "x", "model_profile": "chonk-fp8", "nodes": 1}
+        refused = harness.check({**record, "scenario": "min-nodes-1+moe-triton+eplb+routing-uniform",
+                                 "suite": "benchmarks/standard.tsv"}, {})
+        self.assertEqual(refused[0], "invalid")
+        self.assertIn("real-text suite", refused[1]["reason"])
+        self.assertEqual(harness.check({**record, "scenario": "min-nodes-1+moe-triton+prefix-caching+eplb",
+                                        "suite": "benchmarks/rl-coding.tsv"}, {})[0], "queued")
+
     def test_a_proposal_records_the_scenario_that_runs(self) -> None:
         self.assertEqual(self.state(self.propose())["scenario"], "min-nodes-1+moe-triton+routing-uniform")
 

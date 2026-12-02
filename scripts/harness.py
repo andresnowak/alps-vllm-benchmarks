@@ -35,6 +35,7 @@ from scenario import DISAGGREGATED_LAYER_KEYS, resolve_scenario, select_nodes
 from script_utils import (
     DEFAULT_MODEL_PROFILE,
     NOTES,
+    UNIFORM_ROUTING,
     canonical_sha256,
     file_sha256,
     notes_folder,
@@ -308,6 +309,10 @@ def check(record: dict[str, Any], done: dict[str, str],
         if fp8 := scenario.unsupported_fp8_kv(resolved, record["model_profile"]):
             raise ValueError(f"FP8 KV cache ({', '.join(fp8)}) is blocked: {record['model_profile']} is not known to "
                              "support it (model profile constraint fp8_kv_cache)")
+        if UNIFORM_ROUTING in resolved.get("components", []) and any(
+                engine(resolved, role).get("enable-eplb") for role in ("server", *resolved.get("deployments", {}))):
+            raise ValueError("EPLB under simulated uniform routing (a random-token suite) measures only its cost: "
+                             "judge it on a real-text suite")
         nodes = select_nodes(resolved, record.get("nodes"))
         suite = ROOT / record["suite"]
         key = identity(record["model_profile"], resolved["id"], file_sha256(suite), nodes)
