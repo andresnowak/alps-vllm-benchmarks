@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+
+import loop_config
 
 import harness
 
@@ -27,6 +30,9 @@ class Base(unittest.TestCase):
             patcher = mock.patch.object(harness, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(harness.loop_config, "PATH", Path(directory.name) / "config.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def fake_run(self, command: list[str]) -> str:
         if command[0] in ("sacct", "squeue"):
@@ -111,6 +117,22 @@ class HarnessTests(Base):
         self.assertEqual(self.state(flaky)["state"], "failed")
 
 
+class AdoptTests(Base):
+    def test_a_complete_run_starts_a_line_as_a_done_experiment(self) -> None:
+        run = harness.LEDGER.parent / "results" / "r9"
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(json.dumps({
+            "status": "complete", "run_id": "r9", "scenario": {"id": "tp1-pp4", "model_profile": "chonk-fp8"},
+            "suite": {"path": "benchmarks/standard.tsv"}, "validity": {"status": "ok"}}))
+        with mock.patch.object(harness, "RESULTS", run.parent), mock.patch.object(harness, "verdict", lambda r, t: "first"), \
+                mock.patch("builtins.print"):
+            harness.adopt(argparse.Namespace(run_id="r9", target="general", hypothesis="what limits it?"))
+        record = harness.experiments()["e0001"]
+        self.assertEqual((record["state"], record["run_id"], record["scenario"]), ("done", "r9", "tp1-pp4"))
+        harness.tick(submit=True)  # an adopted run has no duplicate key; a tick must not trip on it
+        self.assertEqual(harness.experiments()["e0001"]["state"], "done")
+
+
 class LineageTests(Base):
     def test_the_lineage_walks_parent_runs_newest_first(self) -> None:
         first, second, third = self.propose(), self.propose(), self.propose()
@@ -122,6 +144,63 @@ class LineageTests(Base):
         self.assertTrue(lines[1].startswith("r1 (experiment e0001)"))
         outside = self.propose(parent="r-old")
         self.assertEqual(harness.lineage(self.state(outside), harness.experiments()), ["r-old (outside this loop); notes: none"])
+
+
+class SettingsTests(Base):
+    def test_settings_change_the_rules_and_are_checked(self) -> None:
+        harness.config_command(argparse.Namespace(key="max_loop_nodes", value="1"))
+        with self.assertRaisesRegex(ValueError, "unknown setting"):
+            loop_config.parse("min_gian=0.1")
+        with self.assertRaisesRegex(ValueError, "must be like"):
+            loop_config.parse("line_stop=two")
+        experiment = self.propose(model_profile="glm-5.3", scenario="baseline", nodes=4)
+        harness.tick(submit=True)
+        self.assertEqual(self.state(experiment)["reason"], "4 nodes > 1")
+        harness.config_command(argparse.Namespace(key="max_loop_nodes", value="24"))
+        self.assertEqual(loop_config.changed(), {})  # a default is not kept in the file
+
+    def test_instructions_reach_the_prompt_and_child_proposals(self) -> None:
+        harness.instructions_file().write_text("<!-- example -->\nOptimize the 20-40 band.\n")
+        told = harness.instructions({"instructions": "One node only."})
+        self.assertIn("Optimize the 20-40 band.", told)
+        self.assertIn("One node only.", told)
+        self.assertNotIn("example", told)
+        harness.instructions_file().unlink()
+        self.assertTrue(harness.instructions({}).startswith("(none"))
+
+    def test_the_loop_records_its_settings_and_stops_at_its_budget(self) -> None:
+        experiment = self.propose()
+        complete = {"status": "complete", "run_id": "r1"}
+        with mock.patch("builtins.print"), mock.patch.object(harness.time, "sleep"), \
+                mock.patch.object(harness, "run_of_job", lambda job: complete), \
+                mock.patch.object(harness, "verdict", lambda run, target: "moved the frontier"), \
+                mock.patch.object(harness, "analyze_run", lambda e, a, f: harness.append(e, "analyzed")):
+            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"]))
+        self.assertEqual(self.state(experiment)["state"], "analyzed")
+        started, ended = [e for e in harness.events() if e["id"] == harness.LOOP]
+        self.assertEqual((started["settings"]["max_analyses"], ended["reason"]), (1, "analysis budget reached (1)"))
+        self.assertNotIn(harness.LOOP, harness.experiments())
+        self.assertFalse(harness.loop_state()["running"])
+
+
+class LineTests(Base):
+    def line(self, name: str, *verdicts: str) -> str:
+        parent = None
+        for number, verdict in enumerate(verdicts):
+            experiment = self.propose(parent=parent)
+            harness.append(experiment, "analyzed", run_id=f"{name}{number}", parent=parent, frontier=verdict)
+            parent = f"{name}{number}"
+        return parent
+
+    def test_an_agent_cannot_extend_a_line_after_two_runs_without_progress(self) -> None:
+        stalled = self.line("a", "moved the frontier", "within noise", "diagnostic")
+        moving = self.line("b", "within noise", "moved the frontier")
+        refused, allowed, user = (self.propose(parent=stalled), self.propose(parent=moving),
+                                  self.propose(parent=stalled, by="user"))
+        harness.tick(submit=False)
+        self.assertEqual(self.state(refused)["state"], "line-stopped")
+        self.assertIn("e0003 (diagnostic), e0002 (within noise)", self.state(refused)["reason"])
+        self.assertEqual([self.state(e)["state"] for e in (allowed, user)], ["queued", "queued"])
 
 
 class KernelTests(Base):
@@ -154,6 +233,66 @@ class KernelTests(Base):
         self.assertEqual(commands[0][commands[0].index("--session-id") + 1], session)
         self.assertEqual(commands[1], ["claude", "--resume", session])
         self.assertIn("Kernel work", Path(self.state(kernel)["brief"]).read_text())
+
+
+LAYER = {"id": "test-layer", "description": "Triton MoE in the decode role.",
+         "role_server": {"decode": {"moe-backend": "triton"}}}
+
+
+class LayerTests(Base):
+    SCENARIO = "disaggregated-pd-pp4-decode-pp4+test-layer"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # A copy of config/ (links) with its own scenarios folder, so written layers stay out of the repository.
+        root = harness.LEDGER.parent
+        scenarios = root / "config" / "scenarios"
+        scenarios.mkdir(parents=True)
+        for path in harness.scenario.SCENARIO_DIR.glob("*.json"):
+            (scenarios / path.name).symlink_to(path)
+        for name in ("platforms", "models"):
+            (root / "config" / name).symlink_to(harness.scenario.ROOT / "config" / name)
+        self.dir = scenarios
+        patches = {"ROOT": root, "SCENARIO_DIR": scenarios, "PLATFORM_DIR": root / "config/platforms",
+                   "MODEL_DIR": root / "config/models"}
+        for target, name, value in (*((harness.scenario, k, v) for k, v in patches.items()), (harness, "tracked", lambda p: False)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def layer(self, layer: dict, scenario: str = SCENARIO) -> str:
+        path = harness.LEDGER.parent / f"layer-{len(harness.experiments())}.json"
+        path.write_text(json.dumps(layer))
+        return self.propose(kind="layer", layer=str(path), scenario=scenario, model_profile="chonk-fp8")
+
+    def test_a_settings_layer_is_written_run_and_listed_until_committed(self) -> None:
+        experiment = self.layer(LAYER)
+        harness.tick(submit=True)
+        self.assertEqual((self.state(experiment)["state"], self.state(experiment)["nodes"]), ("submitted", 2))
+        self.assertEqual(json.loads((self.dir / "test-layer.json").read_text()), LAYER)
+        harness.append(experiment, "done", run_id="r1")
+        with mock.patch("builtins.print") as printed:
+            harness.status(argparse.Namespace())
+        self.assertIn("test-layer.json  e0001 done - its run completed: commit it", printed.call_args.args[0])
+
+    def test_the_same_layer_is_reused_and_another_with_its_id_refused(self) -> None:
+        first = self.layer(LAYER)
+        again = self.layer(LAYER, scenario=f"{self.SCENARIO}+mooncake-max-wr-2048")
+        other = self.layer({**LAYER, "role_server": {"decode": {"moe-backend": "deep_gemm"}}},
+                           scenario=f"{self.SCENARIO}+decode-seqs-1024")
+        harness.tick(submit=False)
+        self.assertEqual([self.state(e)["state"] for e in (first, again, other)], ["queued", "queued", "invalid"])
+        self.assertIn("exists with other settings", self.state(other)["reason"])
+
+    def test_layouts_and_layers_that_do_not_resolve_are_refused_and_not_left_behind(self) -> None:
+        layout = self.layer({**LAYER, "topology": {"nodes": 2}})
+        unused = self.layer(LAYER, scenario="disaggregated-pd-pp4-decode-pp4")
+        no_role = self.layer(LAYER, scenario="min-nodes-1+test-layer")
+        harness.tick(submit=False)
+        self.assertIn("settings layers only", self.state(layout)["reason"])
+        self.assertIn("does not use layer", self.state(unused)["reason"])
+        self.assertIn("role_server", self.state(no_role)["reason"])
+        self.assertFalse((self.dir / "test-layer.json").exists())
 
 
 if __name__ == "__main__":

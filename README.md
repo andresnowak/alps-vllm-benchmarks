@@ -650,16 +650,19 @@ token; decode points ask for 256 at temperature 0, so the output tokens give the
 append-only ledger (`harness/ledger.jsonl`) and short, stateless ticks that check, submit and
 collect runs. An agent (`claude -p` or `pi -p`, read only) analyses each finished run, writes its
 notes and proposes at most two next runs. The loop runs up to 24 nodes on its own; a larger job
-waits for your approval, and kernel work goes to an interactive session. Design:
+waits for your approval, and kernel work goes to an interactive session. You steer the agent in
+`harness/instructions.md`; the loop's numbers are settings (`harness.py config`). Design:
 [docs/harness.md](docs/harness.md).
 
 ```bash
 H="uv run --no-project --python 3.12 scripts/harness.py"
 $H propose --model-profile chonk-fp8 --scenario min-nodes-1+moe-triton \
   --suite benchmarks/standard.tsv --target general --hypothesis "EP4 baseline"
-$H tick --submit             # check, submit within budget, collect finished jobs
+nohup $H loop --set max_analyses=16 > loop.log &   # tick, submit, analyse until a budget ends
+$H config                    # the settings and their defaults
+$H tick --submit             # one step by hand: check, submit within budget, collect
 $H analyze e0001             # one agent call on a finished run (costs money)
-$H status                    # what waits for approval, runs, or finished
+$H status                    # is the loop running; what waits for approval, runs, finished
 $H approve e0002             # or reject; open/close for kernel work
 ```
 

@@ -45,6 +45,8 @@ class AnswerTests(unittest.TestCase):
             ha.validate({"notes": ""})
         with self.assertRaisesRegex(ValueError, "kind"):
             ha.validate({**ANSWER, "proposals": [{**PROPOSAL, "kind": "rewrite"}]})
+        with self.assertRaisesRegex(ValueError, "layer whose id"):
+            ha.validate({**ANSWER, "proposals": [{**PROPOSAL, "kind": "layer", "layer": {"id": "decode-x"}}]})
         with self.assertRaisesRegex(ValueError, "at most 2"):
             ha.validate({**ANSWER, "proposals": [PROPOSAL] * 3})
 
@@ -62,7 +64,7 @@ class AnalyzeRunTests(unittest.TestCase):
             patcher = mock.patch.object(harness, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        for target, value in {"frontier.position": lambda run_id: {"verdict": "first"},
+        for target, value in {"frontier.position": lambda run_id, target=None: {"verdict": "first"},
                               "harness_agent.prompt": lambda *a: "prompt"}.items():
             patcher = mock.patch(target, value)
             patcher.start()
@@ -81,6 +83,14 @@ class AnalyzeRunTests(unittest.TestCase):
         self.assertEqual(state["e0002"]["parent"], "r1")
         self.assertEqual(state["e0002"]["by"], "opus-5.5")
         self.assertIn("Looked at: x.", self.notes.read_text())
+
+    def test_a_proposal_may_start_from_another_run_of_the_results(self) -> None:
+        (harness.RESULTS / "r0").mkdir()
+        answer = {**ANSWER, "proposals": [{**PROPOSAL, "parent": "r0"}, {**PROPOSAL, "parent": "no-such-run"}]}
+        with mock.patch("harness_agent.analyze", lambda *a: answer), mock.patch("builtins.print"):
+            harness.analyze_run("e0001", "opus-5.5")
+        state = harness.experiments()
+        self.assertEqual((state["e0002"]["parent"], state["e0003"]["parent"]), ("r0", "r1"))
 
     def test_a_failed_call_is_recorded_and_can_run_again(self) -> None:
         with mock.patch("harness_agent.analyze", side_effect=RuntimeError("boom")), mock.patch("builtins.print"):

@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from loop_config import settings
 from script_utils import NOTES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,39 +28,43 @@ AGENTS = {
     "sol-6.2": {"cli": "pi", "model": "openai-codex/gpt-6.2-sol", "effort": "medium"},
     "luna-6": {"cli": "pi", "model": "openai-codex/gpt-6-luna", "effort": "medium"},
 }
-DEFAULT_AGENT = "opus-5.5"
 # Read-only tools: Claude Code permission rules, Pi tool names.
 CLAUDE_TOOLS = ("Read", "Grep", "Glob", "Bash(ls:*)", "Bash(du:*)", "Bash(head:*)", "Bash(zcat:*)")
 PI_TOOLS = "read,grep,find,ls"
 MAX_TURNS = 80
 TIMEOUT = 1800
-MAX_PROPOSALS = 2
-# A kernel proposal needs a profile, a part at least this far above its floor, and tried changes.
-KERNEL_MIN_GAP = 1.5
-KINDS = ("benchmark", "kernel")
+KINDS = ("benchmark", "layer", "kernel")
 TARGETS = ("general", "agentic")
 PROPOSAL = {"target": TARGETS, "model_profile": str, "scenario": str, "suite": str, "hypothesis": str, "kind": KINDS}
-SCHEMA = {
-    "type": "object",
-    "required": ["notes", "verdict", "bottleneck", "proposals", "stop"],
-    "properties": {
-        "notes": {"type": "string"}, "verdict": {"type": "string"}, "bottleneck": {"type": "string"},
-        "stop": {"type": "boolean"}, "stop_reason": {"type": "string"},
-        "proposals": {"type": "array", "maxItems": MAX_PROPOSALS, "items": {
-            "type": "object", "required": [*PROPOSAL, "nodes"],
-            "properties": {
-                "target": {"enum": list(TARGETS)}, "kind": {"enum": list(KINDS)},
-                "model_profile": {"type": "string"}, "scenario": {"type": "string"},
-                "suite": {"type": "string"}, "hypothesis": {"type": "string"},
-                "nodes": {"type": ["integer", "null"]},
-                "evidence": {"type": ["object", "null"], "properties": {
-                    "bottleneck": {"type": "string"}, "floor_gap": {"type": "number"},
-                    "profiled_run": {"type": "string"}, "tried": {"type": "array", "items": {"type": "string"}},
-                }},
-            },
-        }},
-    },
-}
+
+
+# The answer's JSON schema; at most max_proposals proposals.
+def schema(max_proposals: int) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "required": ["notes", "verdict", "bottleneck", "proposals", "stop"],
+        "properties": {
+            "notes": {"type": "string"}, "verdict": {"type": "string"}, "bottleneck": {"type": "string"},
+            "stop": {"type": "boolean"}, "stop_reason": {"type": "string"},
+            "proposals": {"type": "array", "maxItems": max_proposals, "items": {
+                "type": "object", "required": [*PROPOSAL, "nodes"],
+                "properties": {
+                    "target": {"enum": list(TARGETS)}, "kind": {"enum": list(KINDS)},
+                    "model_profile": {"type": "string"}, "scenario": {"type": "string"},
+                    "suite": {"type": "string"}, "hypothesis": {"type": "string"},
+                    "nodes": {"type": ["integer", "null"]}, "parent": {"type": ["string", "null"]},
+                    "layer": {"type": ["object", "null"], "properties": {
+                        "id": {"type": "string"}, "description": {"type": "string"}, "server": {"type": "object"},
+                        "role_server": {"type": "object"}, "environment": {"type": "object"},
+                    }},
+                    "evidence": {"type": ["object", "null"], "properties": {
+                        "bottleneck": {"type": "string"}, "floor_gap": {"type": "number"},
+                        "profiled_run": {"type": "string"}, "tried": {"type": "array", "items": {"type": "string"}},
+                    }},
+                },
+            }},
+        },
+    }
 
 
 def root_dir(record: dict[str, Any]) -> Path:
@@ -116,7 +121,8 @@ def profile_summary(manifest: dict[str, Any]) -> str:
 
 
 def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[str, Any],
-           ledger: list[str], lineage: list[str], max_loop_nodes: int) -> str:
+           ledger: list[str], lineage: list[str], instructions: str) -> str:
+    config = settings()
     notes_dir = notes_folder(manifest)
     notes_file = notes_dir / "NOTES.md"
     profiles = manifest.get("profiles")
@@ -134,7 +140,8 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         suites=", ".join(sorted(f"benchmarks/{p.name}" for p in (ROOT / "benchmarks").glob("*.tsv"))),
         profile_summary=profile_summary(manifest),
         lineage="\n".join(f"  - {line}" for line in lineage) or "  (no parent: this run starts the line)",
-        max_loop_nodes=max_loop_nodes, kernel_min_gap=KERNEL_MIN_GAP, ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
+        max_loop_nodes=config["max_loop_nodes"], kernel_min_gap=config["kernel_min_gap"],
+        line_stop=config["line_stop"], max_proposals=config["max_proposals"], instructions=instructions, ledger="\n".join(f"  - {line}" for line in ledger) or "  (nothing yet)",
     )
 
 
@@ -143,7 +150,7 @@ def command(agent: str, text: str, effort: str | None = None, dirs: list[str] = 
     effort = effort or spec["effort"]
     if spec["cli"] == "claude":
         return ["claude", "-p", text, "--model", spec["model"], "--effort", effort, "--output-format", "json",
-                "--json-schema", json.dumps(SCHEMA), "--permission-mode", "dontAsk", "--max-turns", str(MAX_TURNS),
+                "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk", "--max-turns", str(MAX_TURNS),
                 *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS]
     skills = [arg for name in SKILLS for arg in ("--skill", str(ROOT / ".agents/skills" / name))]
     return ["pi", "-p", "--model", spec["model"], "--thinking", effort, "--tools", PI_TOOLS, "--no-session",
@@ -182,12 +189,13 @@ def answer(agent: str, stdout: str) -> dict[str, Any]:
 
 
 def validate(result: dict[str, Any]) -> dict[str, Any]:
-    missing = [key for key in SCHEMA["required"] if key not in result]
+    max_proposals = settings()["max_proposals"]
+    missing = [key for key in schema(max_proposals)["required"] if key not in result]
     if missing:
         raise ValueError(f"answer is missing {', '.join(missing)}")
     proposals = result["proposals"]
-    if not isinstance(proposals, list) or len(proposals) > MAX_PROPOSALS:
-        raise ValueError(f"proposals must be a list of at most {MAX_PROPOSALS}")
+    if not isinstance(proposals, list) or len(proposals) > max_proposals:
+        raise ValueError(f"proposals must be a list of at most {max_proposals}")
     for proposal in proposals:
         for key, rule in PROPOSAL.items():
             value = proposal.get(key)
@@ -198,6 +206,10 @@ def validate(result: dict[str, Any]) -> dict[str, Any]:
         evidence = proposal.get("evidence")
         if proposal["kind"] == "kernel" and not isinstance(evidence, dict):
             raise ValueError("a kernel proposal needs evidence")
+        layer = proposal.get("layer")
+        if proposal["kind"] == "layer" and not (isinstance(layer, dict)
+                                                and layer.get("id") in proposal["scenario"].split("+")):
+            raise ValueError("a layer proposal needs a layer whose id its scenario uses")
     return result
 
 

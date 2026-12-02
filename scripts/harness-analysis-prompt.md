@@ -7,6 +7,13 @@ Load the `benchmarking` and `diagnosis` skills first (.agents/skills/benchmarkin
 read profiles, work out the floors from the architecture (model config.json and safetensors
 headers, the floors checklist), and state the assumptions you made.
 
+## What the user wants
+
+{instructions}
+
+Follow this in the analysis and in your proposals. It can narrow or redirect the work. It does not
+lift the driver's rules (node budget, kernel gate, line stop): the driver enforces them anyway.
+
 ## The run
 
 - Experiment {experiment}: target **{target}**, proposed by {by}.
@@ -37,6 +44,14 @@ Read the notes of the parent runs you need before you judge this one.
 
 ## Its position on the frontier (scripts/frontier.py)
 
+A frontier belongs to the model and a request shape (client, dataset, lengths, arrival mode), so
+runs of different suite files share it when they ask for the same requests. Target **{target}**
+is judged only on the shapes of `judging_suites`; a run with none of them is a `diagnostic`, with
+no verdict. Each shape has a `score`: the mean output tok/s per GPU over
+`score_range_user_tok_s` tok/s per user, before and after this run. Its `bands` show the curve; a
+band with `measured: false` has no point within the targets, so it only borrows a faster
+point's value: that is where the frontier is weakest known.
+
 ```json
 {frontier}
 ```
@@ -44,12 +59,24 @@ Read the notes of the parent runs you need before you judge this one.
 ## What you can propose
 
 - Model profiles: {model_profiles}
-- Scenario layers (compose with `+`; only these exist): {layers}. Read a layer's description in
+- Scenario layers that exist (compose with `+`): {layers}. Read a layer's description in
   config/scenarios/<layer>.json before you say a layout cannot be built: for example
   `min-nodes-1` alone gives TP1 x DP4 (EP4) on one node for a TP1 model.
 - Suites: {suites}
-- Each proposal changes one thing against this run (or its parent) and says why, from your
-  analysis. Use layers that exist.
+- Aim at the judged score: say which shape and band a proposal should raise, and by how much
+  the floors allow. A diagnostic run (another suite) is fine to find a cause; confirm the fix on
+  a judging suite.
+- Each proposal changes one thing against its parent run and says why, from your analysis. The
+  parent is this run unless you set `parent` to another run id from the list below.
+- The driver ends a line after {line_stop} runs in a row (this run, then its parents) that did
+  not move the frontier; diagnostics count as not moving. A proposal from a stopped line is
+  refused: start from another run, or stop.
+- A setting that no layer has yet is `kind: layer`: a vLLM option that exists (for one PD role,
+  through `role_server`, e.g. {{"decode": {{"moe-backend": "triton"}}}}) or an environment variable.
+  Put the layer in `layer` ({{id, description, server, role_server, environment}}) and use its id in
+  `scenario`. The driver writes it to config/scenarios/ and runs it like a benchmark, without
+  approval. Settings only: a new layout (topology, deployments) or anything that needs code is
+  not a layer. The description says what it sets, why, and which run showed the need.
 - A change that needs new code (a kernel, a library or vLLM change) is `kind: kernel`. The loop
   does not run it: a person does it in an interactive session, so make its hypothesis a brief
   for them: what to change, which measurement shows the need, and the gain the floors allow.
@@ -63,7 +90,7 @@ Read the notes of the parent runs you need before you judge this one.
   waits for the user's approval. Prefer the cheapest test of the hypothesis.
 - Already run or proposed in this loop (do not repeat them):
 {ledger}
-- Propose at most 2 experiments, or none and `stop: true` when the frontier no longer moves or
+- Propose at most {max_proposals} experiments, or none and `stop: true` when the frontier no longer moves or
   the remaining room is within noise.
 
 ## Answer
@@ -73,7 +100,7 @@ Do not put timestamps in the notes; the driver adds them. Return only JSON with 
   assumptions, frontier position, bottleneck class and the numbers behind it), Verdict, Next.
 - `verdict`: one line, against the parent and the frontier.
 - `bottleneck`: the class from the diagnosis skill (e.g. "F. HBM-bound decode") and one line why.
-- `proposals`: list of {{target, model_profile, scenario, suite, nodes (or null), hypothesis, kind,
-  evidence}}; `evidence` is null for benchmarks and {{bottleneck, floor_gap, profiled_run, tried}}
-  for kernel work. For kernel work, scenario and suite name the benchmark to run after the change.
+- `proposals`: list of {{target, model_profile, scenario, suite, nodes (or null), parent (or
+  null: this run), hypothesis, kind, layer, evidence}}; `layer` is null except for `kind: layer`; `evidence` is null except for
+  kernel work, where it is {{bottleneck, floor_gap, profiled_run, tried}}. For kernel work, scenario and suite name the benchmark to run after the change.
 - `stop`: true to end this line of experiments; `stop_reason`: why.
