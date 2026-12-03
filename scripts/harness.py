@@ -88,6 +88,7 @@ def experiments() -> dict[str, dict[str, Any]]:
         record["state"], record["changed_at"] = item["event"], item["at"]
         if item["event"] == "submitted":
             record["attempts"] += 1
+            record["submitted_at"] = item["at"]
     return state
 
 
@@ -354,15 +355,24 @@ def submit_command(record: dict[str, Any]) -> list[str]:
             "--scenario", record["scenario"], "--benchmark-suite", record["suite"], "--nodes", str(record["nodes"])]
 
 
-def tick(submit: bool, analyze: bool = False) -> None:
+# A run the loop that started at `since` submitted itself (not one left from before it).
+def own(record: dict[str, Any], since: str | None) -> bool:
+    return since is not None and record.get("submitted_at", "") >= since
+
+
+# Advance, then analyse at most `limit` finished runs: the loop's own runs first, then older ones
+# (none of those when `only_own`).
+def tick(submit: bool, analyze: bool = False, since: str | None = None, limit: int | None = None,
+         only_own: bool = False) -> None:
     advance(submit)
     if analyze:
-        finished = [r["id"] for r in experiments().values() if r["state"] == "done"]
-        for experiment in finished:
-            analyze_run(experiment)
+        finished = sorted((r for r in experiments().values() if r["state"] == "done" and (own(r, since) or not only_own)),
+                          key=lambda r: (not own(r, since), r["changed_at"]))[:limit]
+        for record in finished:
+            analyze_run(record["id"])
         if finished:
-            # Check and submit the new proposals now, not a tick later.
-            advance(submit)
+            # Check and submit the new proposals now, not a tick later (none once the budget is spent).
+            advance(submit and (limit is None or len(finished) < limit))
 
 
 # Collect, check and submit, under the ledger lock.
@@ -672,22 +682,28 @@ def loop(args: argparse.Namespace) -> None:
         raise SystemExit(f"a loop already runs (pid {running['pid']}, since {running['at']}); stop it first")
     config = loop_config.settings()
     with locked():
-        first = analysed(experiments())
+        first, since = analysed(experiments()), now()
         append(LOOP, "loop-started", pid=os.getpid(), host=socket.gethostname(), settings=config,
                analysed_before=first, instructions_sha256=canonical_sha256(instructions({})))
     start, reason = time.time(), None
     try:
         while reason is None:
             config = loop_config.settings()
+            # At the budget the loop submits nothing more, but still analyses the runs it submitted.
+            left = config["max_analyses"] - (analysed(experiments()) - first)
             print(f"[{now()}] tick", flush=True)
             try:
-                tick(True, True)
+                tick(left > 0, True, since=since, limit=max(left, 0) or None, only_own=left <= 0)
             except Exception as error:  # noqa: BLE001 - one failed tick must not end the loop
                 print(f"[{now()}] tick failed: {error!r}", flush=True)
             state = experiments()
             new, waiting = analysed(state) - first, sum(1 for r in state.values() if r["state"] in OPEN)
+            mine = sorted(r["id"] for r in state.values() if r["state"] in ("submitted", "done") and own(r, since))
             print(f"[{now()}] new analyses {new}/{config['max_analyses']}, open experiments {waiting}", flush=True)
-            if new >= config["max_analyses"]:
+            if new >= config["max_analyses"] and mine and time.time() - start <= config["max_hours"] * 3600:
+                print(f"[{now()}] budget reached; waiting for this loop's own runs: {', '.join(mine)}", flush=True)
+                time.sleep(config["interval_s"])
+            elif new >= config["max_analyses"]:
                 reason = f"analysis budget reached ({config['max_analyses']})"
             elif not waiting:
                 reason = "nothing left to run or analyse"

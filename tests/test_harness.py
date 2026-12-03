@@ -204,6 +204,38 @@ class SettingsTests(Base):
         self.assertNotIn(harness.LOOP, harness.experiments())
         self.assertFalse(harness.loop_state()["running"])
 
+    def test_at_its_budget_the_loop_still_analyses_its_own_runs_but_submits_nothing(self) -> None:
+        backlog = self.propose()
+        harness.tick(submit=True)  # a run left from an earlier loop
+        harness.LEDGER.write_text(harness.LEDGER.read_text().replace('"at": "20', '"at": "19'))
+        mine, unsent = self.propose(suite="benchmarks/pareto-decode.tsv"), None
+        order: list[str] = []
+
+        def analyze(experiment: str) -> None:
+            nonlocal unsent
+            order.append(experiment)
+            harness.append(experiment, "analyzed")
+            unsent = unsent or self.propose(suite="benchmarks/rl-coding.tsv")  # a proposal at the budget
+
+        with mock.patch("builtins.print"), mock.patch.object(harness.time, "sleep"), \
+                mock.patch.object(harness, "run_of_job", lambda job: {"status": "complete", "run_id": f"r{job}"}), \
+                mock.patch.object(harness, "verdict", lambda run, target: "moved the frontier"), \
+                mock.patch.object(harness, "analyze_run", analyze):
+            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"]))
+        self.assertEqual(order, [backlog, mine])
+        self.assertEqual(self.state(unsent)["state"], "queued")
+        self.assertEqual(harness.events()[-1]["reason"], "analysis budget reached (1)")
+
+    def test_the_loops_own_finished_runs_are_analysed_before_older_ones(self) -> None:
+        old, new = self.propose(), self.propose(suite="benchmarks/pareto-decode.tsv")
+        for experiment, at in ((old, "2020-01-01T00:00:00Z"), (new, "2026-01-01T00:00:00Z")):
+            harness.LEDGER.open("a").write(json.dumps({"at": at, "id": experiment, "event": "submitted", "job": "1"}) + "\n")
+            harness.append(experiment, "done", run_id=f"r-{experiment}")
+        order: list[str] = []
+        with mock.patch("builtins.print"), mock.patch.object(harness, "analyze_run", order.append):
+            harness.tick(False, True, since="2025-01-01T00:00:00Z", limit=1)
+        self.assertEqual(order, [new])
+
 
 class LineTests(Base):
     def line(self, name: str, *verdicts: str) -> str:

@@ -74,7 +74,7 @@ analysis can run again with `harness analyze`.
 | Command | What it does |
 |---|---|
 | `harness.py propose --model-profile P --scenario S --suite F --target general\|chat\|agentic\|rl\|eval --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` are optional) |
-| `harness.py loop [--set KEY=VALUE ...]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. Run it with `nohup` |
+| `harness.py loop [--set KEY=VALUE ...]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. Run it with `nohup`. See [When the loop stops](#when-the-loop-stops) |
 | `harness.py config [KEY VALUE]` | List the settings, or change one |
 | `harness.py tick` | Collect, check, and print what it would submit |
 | `harness.py tick --submit [--analyze]` | The same, but submit, and analyse finished runs |
@@ -115,6 +115,17 @@ The agent (Pi or Claude Code) sees the other loops' ledgers in its prompt and ma
 their runs' notes when another loop measured what it needs. It follows only its own loop's
 instructions: Claude Code is denied the other `instructions.md` files; for Pi, which has no
 per-file rules, the prompt says so.
+
+### When the loop stops
+
+`loop` counts the analyses it makes itself (`max_analyses`, default 16) and stops at the first of:
+
+- **The analysis budget.** Each tick analyses the finished runs that this loop submitted first, then
+  older runs left from before it started. A tick never goes past the budget. At the budget the loop
+  submits nothing more, but it waits for the runs it submitted and analyses them before it stops, so
+  it never leaves its own results without a verdict. Their proposals stay `queued` for the next loop.
+- **Nothing left:** no experiment is open.
+- **The time budget** (`max_hours`, default 24): this stops the loop even while its own runs are open.
 
 ## Settings
 

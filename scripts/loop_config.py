@@ -44,7 +44,7 @@ DEFAULTS: dict[str, tuple[Any, str]] = {
     "kernel_min_gap": (1.5, "an agent's kernel proposal needs a part at least this far above its floor"),
     "agent": ("opus-5.5", "the analysis agent (harness_agent.AGENTS)"),
     "effort": ("medium", "the agent's thinking effort"),
-    "max_analyses": (16, "harness.py loop stops after this many new analyses"),
+    "max_analyses": (16, "harness.py loop submits nothing after this many new analyses, and stops once its own runs are analysed"),
     "max_hours": (24.0, "... or after this many hours"),
     "interval_s": (600, "seconds between the loop's ticks"),
 }
