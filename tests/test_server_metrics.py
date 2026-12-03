@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -82,6 +85,21 @@ vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 1.0
         self.assertEqual(result["running"], {"mean": 12.0, "max": 16.0})
         self.assertEqual(result["kv_usage"]["max"], 0.5)
         self.assertEqual(result["samples"], 2)
+
+    def test_the_sampler_keeps_every_sample_with_its_time(self) -> None:
+        sample = {"running": 4.0, "waiting": 0.0, "kv_usage": 0.1, "waiting_by_reason": {}, "engines": {}}
+        with mock.patch.object(server_metrics, "gauges", return_value=sample), \
+                mock.patch.object(server_metrics, "SAMPLE_SECONDS", 0.01):
+            sampler = server_metrics.Sampler({"prefill": "http://p:8000", "decode": "http://d:8000"})
+            time.sleep(0.05)
+            sampler.stop()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "raw" / "gauges-repetition-1.jsonl"
+            sampler.write(path)
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual({row["role"] for row in rows}, {"prefill", "decode"})
+        self.assertEqual([row["t"] for row in rows], sorted(row["t"] for row in rows))
+        self.assertEqual(rows[0]["running"], 4.0)
 
     def test_step_tokens_and_preemptions_are_per_invocation(self) -> None:
         def body(steps: int, tokens: float, preempted: float) -> bytes:

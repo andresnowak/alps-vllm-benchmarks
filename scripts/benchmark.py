@@ -1510,6 +1510,8 @@ def main() -> int:
                     warmups=args.warmups, duration=point.get("duration"),
                     effective=point_records[point["name"]]["effective_input_len"])
                 sampled = sampler.stop()
+                gauges_file = raw_dir / point["name"] / f"gauges-repetition-{repetition}.jsonl"
+                sampler.write(gauges_file)
                 point_metrics = server_metrics.difference_all(
                     metrics_before, server_metrics.scrape_all(metric_urls)
                 )
@@ -1533,6 +1535,7 @@ def main() -> int:
                         "command": command,
                         **extra,
                         "server_metrics": point_metrics,
+                        "gauges_series": str(gauges_file.relative_to(output_dir)),
                     }
                 )
                 atomic_json(output_dir / "manifest.json", manifest)

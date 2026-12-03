@@ -30,8 +30,9 @@ lift the driver's rules (node budget, kernel gate, line stop): the driver enforc
 - Run id: {run_id}
 - Run record: {results_dir}/manifest.json (scenario, topology, server commands, per-point
   aggregates, validity flags, stage times, profile windows), {results_dir}/summary.tsv (one row
-  per point, with the server's queue, prefill and decode times), raw client results under
-  {results_dir}/raw/
+  per point, with the server's queue, prefill and decode times), raw client results and the
+  server gauges every second (`gauges-repetition-<n>.jsonl`: running, waiting, KV use per engine)
+  under {results_dir}/raw/<point>/
 - Logs: {logs_dir}/ (server logs, KV-cache capacity at startup)
 - Model checkpoint (config.json, safetensors headers): {model_dir}
 - Profile traces: {profiles}

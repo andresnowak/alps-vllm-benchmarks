@@ -6,15 +6,20 @@ each request spent decoding, which separates decode from queueing and prefill in
 scripts/benchmark.py reads these histograms from every engine's /metrics before and after an
 invocation and keeps the difference, so each point records what its own requests saw. During
 the invocation a Sampler reads the gauges every second (running and waiting requests, waiting by
-reason, KV-cache use): they show whether the sequence cap or the KV cache binds.
+reason, KV-cache use): they show whether the sequence cap or the KV cache binds. The run keeps the
+whole time series too (Sampler.write: one JSON line per server and second, raw/<point>/), so bursts,
+queue growth and the drain at the end of a step stay visible, not only their mean and max.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import statistics
 import threading
+import time
+from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
@@ -139,7 +144,8 @@ class Sampler:
     """Read every server's gauges each SAMPLE_SECONDS until stop(); stop() returns, per role, the
     mean and max of running and waiting requests, waiting by reason, and KV-cache use, each engine's
     (DP rank's) too, and how unevenly the engines carry the load. Means use only the samples with
-    requests in the server, so the client's start-up does not dilute them."""
+    requests in the server, so the client's start-up does not dilute them. Each sample carries its
+    Unix time `t`; write() saves them all."""
 
     def __init__(self, urls: dict[str, str]) -> None:
         self.urls, self.samples = urls, {role: [] for role in urls}
@@ -152,7 +158,7 @@ class Sampler:
             for role, url in self.urls.items():
                 value = gauges(url)
                 if value is not None:
-                    self.samples[role].append(value)
+                    self.samples[role].append({"t": round(time.time(), 3), **value})
             self.done.wait(SAMPLE_SECONDS)
 
     def stop(self) -> dict[str, dict[str, Any] | None]:
@@ -179,6 +185,15 @@ class Sampler:
                 "engines": engines, "dp_imbalance": dp_imbalance(engines),
             }
         return result
+
+
+    # Every sample, one JSON line each ({"role", "t", running, waiting, kv_usage, waiting_by_reason,
+    # engines}), in time order. Call it after stop().
+    def write(self, path: Path) -> None:
+        rows = sorted(({"role": role, **sample} for role, samples in self.samples.items() for sample in samples),
+                      key=lambda row: row.get("t", 0.0))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
 
 
 def _quantile(buckets: dict[float, float], count: float, q: float) -> float | None:

@@ -221,6 +221,7 @@ The targets and what each optimizes follow the profiles of [Benchmarking Workloa
 | Data | Where | Path in the manifest |
 |---|---|---|
 | Run record | `results/<run>/` | |
+| Server gauges every second (running, waiting, waiting by reason, KV use; per engine), one JSON line per server and sample | `results/<run>/raw/<point>/gauges-repetition-<n>.jsonl` | per repetition `gauges_series` |
 | Output check: per-token log-probabilities, answers, per-question results | `results/<run>/quality.json.gz` | `quality` |
 | Notes | `$NOTES_ROOT/<run>/`, default `notes/` | `notes` |
 | Profile traces and `summary.json` | `$PROFILE_ROOT/run-<job>/`, on Ritom | `profiles.dir` |
