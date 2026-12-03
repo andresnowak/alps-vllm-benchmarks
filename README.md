@@ -654,13 +654,25 @@ scripts/make-rollouts.py --source math --tokenizer $T --median 5500 --sigma 0.9 
 
 Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA activity only); armed
 but idle it records nothing and costs nothing. After the last measured pass, `benchmark.py`
-replays the suite's lowest- and highest-load points (`PROFILE_POINTS` names others, or `none`) and
-opens one window in each, once requests are running. Driver points replay with their own driver
-and fresh prompts: a rollout point its whole step (the window opens after 60 s of load, when the
-contexts have grown), a multi-turn point fresh conversations, an eval point its warmup share;
-AgentX points are not profiled (a replay lasts at least 15 minutes). In each window every worker records
-`TORCH_PROFILE_STEPS` (20) engine steps, with kernels inside CUDA graphs, NCCL/DeepEP kernels and
-idle gaps, as one Chrome trace per rank (Perfetto opens them). The windows come last because after
+replays the suite's lowest- and highest-load points (`PROFILE_POINTS` names others, or `none`).
+Driver points replay with their own driver and fresh prompts: a rollout point its whole step, a
+multi-turn point fresh conversations, an eval point its warmup share; AgentX points are not
+profiled (a replay lasts at least 15 minutes). The server's gauges (`/metrics`, every 0.25 s) decide
+when windows open:
+
+- **peak:** when every engine runs its sequence cap, or the running requests have stopped growing
+  for 3 s; a rollout waits at least 60 s first (its requests all start at once, and the first minute
+  is their prefill). If the running requests start to fall first, the window opens at once
+  (`after-peak`). PD runs, whose roles set their caps in their own configs, use the plateau rule.
+- **drain**, for points whose load ends (rollout, agentic rollout, eval): when the running requests
+  fall to 25% of their highest with none waiting, the slow tail of the step or pass.
+
+In each window every worker records `TORCH_PROFILE_STEPS` (50) engine steps, with kernels inside
+CUDA graphs, NCCL/DeepEP kernels and idle gaps, as one Chrome trace per rank (Perfetto opens them).
+A window is over when its trace files stop appearing; if the replay ends first, the window is
+stopped so the steps it recorded are kept. The manifest records each window's kind, trigger, start
+time and the gauges at its start and end, and the replay's gauges are kept in
+`raw/<point>/profile-gauges.jsonl`. nsys records one window per run: the peak. The windows come last because after
 one, TTFT stays about 11% higher at low load. Traces go to `$PROFILE_ROOT/run-<job>/` (by default
 `/ritom/scratch/cscs/$USER/alps-vllm-benchmarks/profiles`, gzipped after the run); the manifest's
 `profiles` records the path relative to that root, each window and any failure, which does not fail

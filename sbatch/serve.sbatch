@@ -154,7 +154,7 @@ CLIENT_CACHE="${CLIENT_CACHE:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/c
 # Ritom scratch; the run record stores their path relative to PROFILE_ROOT. TORCH_PROFILE=0 skips it.
 PROFILE_ROOT="${PROFILE_ROOT:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/profiles}"
 TORCH_PROFILE="${TORCH_PROFILE:-1}"
-TORCH_PROFILE_STEPS="${TORCH_PROFILE_STEPS:-20}"
+TORCH_PROFILE_STEPS="${TORCH_PROFILE_STEPS:-50}"
 export PROFILE_ROOT TORCH_PROFILE TORCH_PROFILE_STEPS
 LOGDIR="${LOGROOT}/run-${SLURM_JOB_ID}"
 mkdir -p "${LOGDIR}" "${RESULTS_ROOT}"

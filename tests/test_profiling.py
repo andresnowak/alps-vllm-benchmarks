@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -64,6 +67,111 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(profiling.kind({"server": {}}), "torch")
         os.environ["TORCH_PROFILE"] = "0"
         self.assertIsNone(profiling.kind({"server": {}}))
+
+
+
+def gauges(running: float, waiting: float = 0.0, engines: tuple[float, ...] = ()) -> dict:
+    return {"running": running, "waiting": waiting, "kv_usage": 0.5, "waiting_by_reason": {},
+            "engines": {str(i): {"running": r} for i, r in enumerate(engines)}}
+
+
+class WindowTests(unittest.TestCase):
+    def windows(self, **options: object) -> profiling.Windows:
+        options = {"cap": 128, "drain": True, "traces": None, "min_load": 0.0} | options
+        windows = profiling.Windows({"server": "http://s:8000"}, "torch", {}, **options)
+        windows.load_started = time.time() - 100
+        return windows
+
+    def test_the_peak_is_a_full_cap_a_plateau_or_the_first_fall(self) -> None:
+        w = self.windows()
+        now = time.time()
+        w.history = [(now - 1, 400.0), (now, 500.0)]
+        self.assertEqual(w.peak(gauges(500, engines=(125, 123, 128, 124))), "cap")
+        self.assertIsNone(w.peak(gauges(500, engines=(125, 90, 128, 124))))  # one engine not full, still growing
+        w.history = [(now - 4 + t / 4, 300.0) for t in range(17)]
+        self.assertEqual(w.peak(gauges(300)), "plateau")
+        w.history = [(now - 1, 100.0), (now, 80.0)]
+        self.assertEqual(w.peak(gauges(80)), "after-peak")
+        late = self.windows(min_load=60.0)
+        late.load_started = time.time()
+        late.history = [(now - 4 + t / 4, 300.0) for t in range(17)]
+        self.assertIsNone(late.peak(gauges(300)))  # a rollout's first minute is its prompts' prefill
+
+    def test_the_drain_is_the_tail_with_nothing_waiting(self) -> None:
+        w = self.windows()
+        w.history = [(time.time(), 400.0)]
+        self.assertEqual(w.drained(gauges(90)), "drain")
+        self.assertIsNone(w.drained(gauges(90, waiting=5)))
+        self.assertIsNone(w.drained(gauges(0)))  # the load has ended: nothing to record
+        self.assertIsNone(w.drained(gauges(150)))
+
+    def test_a_replay_gets_a_peak_and_a_drain_window_and_keeps_its_gauges(self) -> None:
+        loads = iter([gauges(0)] * 2 + [gauges(400, 100, (100, 100, 100, 100))] * 3 + [gauges(n) for n in (300, 200, 90)])
+        last = [gauges(90)]
+
+        def reading(url: str) -> dict:
+            last[0] = next(loads, last[0])
+            return last[0]
+
+        with tempfile.TemporaryDirectory() as folder:
+            traces = Path(folder) / "run-1"
+            traces.mkdir()
+
+            def start(urls: dict, path: str) -> dict:
+                (traces / f"rank0.{time.monotonic_ns()}.pt.trace.json").write_text("{}")
+                return {"server": 200}
+
+            record: dict = {}
+            with mock.patch.object(profiling.server_metrics, "gauges", reading), mock.patch.object(profiling, "post", start), \
+                    mock.patch.multiple(profiling, POLL_SECONDS=0.0, PLATEAU_SECONDS=0.0, TRACE_SETTLE_SECONDS=0.0):
+                windows = profiling.Windows({"server": "http://s:8000"}, "torch", record, cap=100, drain=True, traces=traces,
+                                            min_load=0.0)
+                windows.start()
+                windows.join(timeout=10)
+                windows.finish(Path(folder) / "raw" / "profile-gauges.jsonl")
+                rows = [json.loads(line) for line in (Path(folder) / "raw" / "profile-gauges.jsonl").read_text().splitlines()]
+        self.assertNotIn("error", record)
+        self.assertEqual([(w["kind"], w["trigger"], w["traces"]) for w in record["windows"]],
+                         [("peak", "cap", 1), ("drain", "drain", 1)])
+        self.assertEqual(record["windows"][0]["gauges_start"]["server"]["waiting"], 100)
+        self.assertTrue(rows and all("t" in row and "server" in row for row in rows))
+
+    def test_a_replay_that_ends_first_records_why_there_is_no_window(self) -> None:
+        record: dict = {}
+        with mock.patch.object(profiling.server_metrics, "gauges", lambda url: gauges(0)), \
+                mock.patch.object(profiling, "POLL_SECONDS", 0.0):
+            windows = profiling.Windows({"server": "http://s:8000"}, "torch", record, cap=100, drain=True, traces=None)
+            windows.start()
+            windows.finish()
+        self.assertEqual(record["windows"], [{"kind": "peak", "skipped": "the replay ended before any request ran"}])
+
+    def test_a_window_the_replay_outlives_is_stopped_so_its_steps_are_kept(self) -> None:
+        calls: list[str] = []
+        with tempfile.TemporaryDirectory() as folder:
+            traces = Path(folder)
+
+            def post(urls: dict, path: str) -> dict:
+                calls.append(path)
+                if path == "stop_profile":  # only a stop writes this window's traces
+                    (traces / "rank0.1.pt.trace.json").write_text("{}")
+                return {"server": 200}
+
+            record: dict = {}
+            with mock.patch.object(profiling.server_metrics, "gauges", lambda url: gauges(50, engines=(25, 25))), \
+                    mock.patch.object(profiling, "post", post), \
+                    mock.patch.multiple(profiling, POLL_SECONDS=0.0, TRACE_SETTLE_SECONDS=0.0):
+                windows = profiling.Windows({"server": "http://s:8000"}, "torch", record, cap=25, drain=False, traces=traces)
+                windows.start()
+                while not record["windows"]:
+                    time.sleep(0.01)
+                windows.finish()
+        self.assertEqual(calls, ["start_profile", "stop_profile"])
+        self.assertEqual(record["windows"][0]["traces"], 1)
+        self.assertIn("stopped_early", record["windows"][0])
+
+    def test_the_cap_comes_from_the_scenario_but_not_for_pd(self) -> None:
+        self.assertEqual(profiling.engine_cap({"server": {"max-num-seqs": 128}}), 128)
+        self.assertIsNone(profiling.engine_cap({"mode": "disaggregated", "server": {"max-num-seqs": 16}}))
 
 
 if __name__ == "__main__":

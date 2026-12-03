@@ -977,8 +977,9 @@ def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], mani
         publish_jit_cache_after_warmup(args.logdir.resolve()))
 
 
-# Replay the chosen points with one profile window each (profiling.py), after the measured
-# passes. A failed replay or window is recorded and the run carries on.
+# Replay the chosen points with their profile windows (profiling.Windows: peak, and drain for a
+# point whose load ends), after the measured passes. A failed replay or window is recorded and the
+# run carries on.
 def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest: dict[str, Any],
                 output_dir: Path, raw_dir: Path, urls: dict[str, str]) -> None:
     profiler = profiling.kind(manifest["scenario"])
@@ -995,24 +996,27 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
         label = f"profile {point['name']}"
         entry: dict[str, Any] = {"point": point["name"]}
         record["windows"].append(entry)
+        windows = profiling.Windows(
+            urls, profiler, entry, cap=profiling.engine_cap(manifest["scenario"]),
+            drain=point.get("driver", "") in profiling.DRAINING, traces=root_dir(record["dir"]),
+            min_load=profiling.MIN_LOAD_SECONDS.get(point.get("driver", ""), profiling.DEFAULT_MIN_LOAD_SECONDS))
         try:
             replay = profiling.replay_point(point)
             result_file = raw_dir / point["name"] / "profile-replay.json"
-            delay = profiling.ROLLOUT_DELAY if point.get("driver") in (rollout.DRIVER, agentic_rollout.DRIVER) else profiling.DELAY
+            windows.start()
             if point.get("driver"):
                 # Its own driver, as the measured passes run it, with new prompts or conversations.
                 log_status(f"{label}: starting; replay with driver {point['driver']} profiler={profiler}")
-                thread = profiling.window(urls, profiler, entry, delay)
                 run_point(args, replay, result_file, label, f"{point['name']}-profile", seed=900,
                           warmups=0, duration=point.get("warmup_duration"), effective=None)
             else:
                 command = build_benchmark_command(args, replay, result_file, label=f"{point['name']}-profile", warmups=0)
                 log_status(f"{label}: starting; replay prompts={replay['prompts']} profiler={profiler}")
-                thread = profiling.window(urls, profiler, entry, delay)
                 run_bench_client(command, label, result_file, replay["prompts"])
-            thread.join()
         except Exception as error:  # noqa: BLE001 - a failed window is recorded; the run carries on
             entry["error"] = repr(error)
+        finally:
+            windows.finish(raw_dir / point["name"] / "profile-gauges.jsonl")
         log_status(f"{label}: {'failed; ' + entry['error'] if 'error' in entry else 'complete'}")
         atomic_json(output_dir / "manifest.json", manifest)
     manifest["stages"]["profile_completed_at"] = utc_now()
