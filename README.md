@@ -666,8 +666,10 @@ one, TTFT stays about 11% higher at low load. Traces go to `$PROFILE_ROOT/run-<j
 `profiles` records the path relative to that root, each window and any failure, which does not fail
 the run (`scripts/profiling.py`).
 
-`trace_summary.py` writes `summary.json` per run: per rank and window, busy time, idle gaps and
-kernel time by class, and first a comparison of the ranks of each window (`windows`). Fast ranks
+`trace_summary.py` writes `summary.json` per run: per rank and window, busy time, kernel time by
+class (copies and memsets as `copy`), idle gaps (a histogram from 5 µs; each gap of 20 µs or more
+by kind: between steps, inside a step, before a collective or PP transfer, window start or end,
+server idle; the ten longest with the operation before and after and their step), and first a comparison of the ranks of each window (`windows`). Fast ranks
 wait for a slow one inside the collective kernels, so a straggler shows as more compute and less
 communication: `compute` and `moe` give the slowest rank and its compute over the mean (1.0 even),
 `waiting_share` each rank's share of time in communication, and with pipeline stages

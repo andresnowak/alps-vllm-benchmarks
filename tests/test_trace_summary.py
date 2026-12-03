@@ -13,8 +13,21 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import trace_summary
 
 
-def kernel(name: str, ts: float, dur: float, tid: int = 7) -> dict:
-    return {"cat": "kernel", "ph": "X", "name": name, "ts": ts, "dur": dur, "pid": 0, "tid": tid}
+def kernel(name: str, ts: float, dur: float, tid: int = 7, graph: int = 0, correlation: int = 0) -> dict:
+    return {"cat": "kernel", "ph": "X", "name": name, "ts": ts, "dur": dur, "pid": 0, "tid": tid,
+            "args": {"graph id": graph, "correlation": correlation}}
+
+
+def copy(name: str, ts: float, dur: float) -> dict:
+    return {"cat": "gpu_memcpy", "ph": "X", "name": name, "ts": ts, "dur": dur, "pid": 0, "tid": 7}
+
+
+def write(directory: str, events: list[dict]) -> Path:
+    path = Path(directory) / "w" / "dp0_pp1_tp0_dcp0_ep0_rank1.123.pt.trace.json.gz"
+    path.parent.mkdir()
+    with gzip.open(path, "wt") as stream:
+        json.dump({"traceEvents": events}, stream)
+    return path
 
 
 class TraceSummaryTests(unittest.TestCase):
@@ -23,16 +36,43 @@ class TraceSummaryTests(unittest.TestCase):
                   kernel("flash_fwd_kernel", 3000, 100), kernel("nvjet_sm90_tst", 3100, 100),
                   {"cat": "cuda_runtime", "ph": "X", "name": "cudaLaunchKernel", "ts": 0, "dur": 5}]
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "w" / "dp0_pp1_tp0_dcp0_ep0_rank1.123.pt.trace.json.gz"
-            path.parent.mkdir()
-            with gzip.open(path, "wt") as stream:
-                json.dump({"traceEvents": events}, stream)
+            write(directory, events)
             summary = trace_summary.summarize(Path(directory))
         trace = summary["traces"][0]
         self.assertEqual(trace["rank"], "dp0_pp1_tp0_dcp0_ep0_rank1")
         self.assertEqual((trace["span_ms"], trace["busy_ms"]), (3.2, 0.8))
-        self.assertEqual(trace["idle_gaps"], {"count": 1, "total_ms": 2.4, "max_ms": 2.4})
+        gaps = trace["idle_gaps"]
+        self.assertEqual((gaps["count"], gaps["total_ms"], gaps["max_ms"]), (1, 2.4, 2.4))
+        self.assertEqual(gaps["histogram"][">1000us"], {"count": 1, "ms": 2.4})
+        self.assertEqual(gaps["by_kind"], {"window_start": {"count": 1, "ms": 2.4}})  # before any forward pass
         self.assertEqual(trace["kernel_time_pct"], {"moe": 40.0, "communication": 40.0, "attention": 10.0, "gemm": 10.0})
+
+    def test_gaps_are_told_apart_by_where_they_fall_in_the_step(self) -> None:
+        events = [
+            kernel("nvjet_sm90_tst", 0, 100, graph=5, correlation=1),          # step 1's forward pass (graph)
+            copy("Memcpy DtoH (Device -> Pinned)", 100, 10),                   # its sampled tokens: step 1 ends
+            kernel("_prepare_pos_seq_lens_kernel", 160, 10),                   # 50 us later: input prep (CPU)
+            copy("Memcpy HtoD (Pinned -> Device)", 200, 10),                   # 30 us later
+            kernel("nvjet_sm90_tst", 230, 70, graph=5, correlation=2),         # 20 us later: step 2's forward
+            kernel("fused_moe_kernel", 340, 60, graph=5, correlation=2),       # 40 us later: inside the step
+            kernel("ncclDevKernel_AllGather_RING_LL", 425, 25, graph=5, correlation=2),   # 25 us: before a collective
+            kernel("ncclDevKernel_SendRecv", 480, 20, graph=5, correlation=2),            # 30 us: before a PP transfer
+            kernel("nvjet_sm90_tst", 60_500, 100, graph=5, correlation=3),     # 60 ms: the server had no work
+            copy("Memcpy DtoH (Device -> Pinned)", 60_600, 10),                # step 3 ends: the window's last step
+            kernel("ncclDevKernel_SendRecv", 900_000, 20),                     # the profiler stops at the next op
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            trace = trace_summary.summarize_file(write(directory, events))
+        gaps = trace["idle_gaps"]
+        self.assertEqual({kind: row["count"] for kind, row in gaps["by_kind"].items()},
+                         {"between_steps": 3, "inside_step": 1, "before_collective": 1, "before_pp_transfer": 1,
+                          "server_idle": 1, "window_end": 1})
+        self.assertEqual(gaps["steps"], 2)  # two device-to-host copies, each after model work: two step ends
+        self.assertEqual([g["kind"] for g in gaps["longest"][:2]], ["window_end", "server_idle"])
+        self.assertEqual(gaps["longest"][2], {"us": 50.0, "kind": "between_steps", "step": 1,
+                                              "after": "Memcpy DtoH (Device -> Pinned)", "before": "_prepare_pos_seq_lens_kernel"})
+        self.assertEqual(gaps["histogram"]["20-100us"]["count"], 6)
+        self.assertIn("copy", trace["kernel_time_pct"])  # copies count as busy
 
     def test_ranks_are_compared_per_window_and_stages_apart(self) -> None:
         def trace(role: str, rank: str, stamp: int, compute: float, comm: float, moe: float) -> dict:
@@ -49,7 +89,8 @@ class TraceSummaryTests(unittest.TestCase):
     def test_kernel_classes(self) -> None:
         cases = {"chunk_kda_fwd_kernel_h": "linear_attention", "deep_gemm::fp8_gemm_kernel": "gemm",
                  "void at::native::sbtopk::gatherTopK": "quant_routing", "_sssglu_and_mul_kernel": "other",
-                 "deep_ep::internode::dispatch": "communication",
+                 "deep_ep::internode::dispatch": "communication", "void deep_ep::intranode::combine<bf16>": "communication",
+                 "_combine_sampled_and_draft_tokens_kernel": "other",  # vLLM input prep, not DeepEP's combine
                  # DeepGEMM's grouped GEMMs are the MoE experts; its normal ones are dense (job 5515556).
                  "void deep_gemm::sm90_fp8_gemm_1d2d_impl<(cute::UMMA::Major)0, 0u, 3840u, 1792u, 132u, "
                  "(deep_gemm::GemmType)1, cutlass::bfloat16_t>": "moe",
