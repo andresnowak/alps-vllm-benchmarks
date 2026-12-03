@@ -21,6 +21,18 @@ the cap), all sent at once, temperature 1. Steps of 128 to 1,024 rollouts. No TT
 - Engine limits before layouts: sweep max-num-seqs and max-num-batched-tokens on each layout.
 - Say for each proposal which points and metric it should improve, and by how much the floors allow.
 
+**Where this loop stands (2026-12-03).** The one-node engine limits are settled: max-num-seqs 128
+with max-num-batched-tokens 4,096 fixed the g64 collapse (+60% output per GPU, slowest rollouts 4 ->
+25 tok/s); caps 112-176, other step budgets, the tuned MoE configs, DeepGEMM MoE and a 0.92 memory
+share moved nothing beyond noise, and caps above 128 collapse again with BF16 KV. Chonk runs now
+carry the KDA projection patch (vllm/0004: the KDA input projection on Hopper kernels). Next:
+- Layouts that give each rollout more KV room or more GPUs per step, starting from cap 128 /
+  budget 4,096: e.g. two nodes (DP8, EP8), and others the floors suggest. Re-sweep the engine
+  limits on any new layout.
+- Why the prefix cache hit rate is only 0.4-0.5 when 16 samples share each prompt: find the cause
+  (block size, hybrid KDA state caching, eviction, arrival order) before relying on it, and test
+  the setting that fixes it.
+
 **FP8 KV cache: blocked.** The driver refuses an FP8 KV cache (`kv-cache-dtype` fp8, any role)
 unless the model profile is known to support it (constraint `fp8_kv_cache`): only GLM-5.3 is.
 Earlier FP8 KV runs are not rivals on the frontier. Gain KV room in other ways (sequence caps,

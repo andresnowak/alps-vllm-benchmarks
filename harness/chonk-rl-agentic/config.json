@@ -8,5 +8,8 @@
     ]
   },
   "quality_max_logprob_diff": 0.05,
-  "quality_min_top1_agreement": 0.975
+  "quality_min_top1_agreement": 0.975,
+  "quality_reference": {
+    "chonk-fp8": "20261202T222257Z-5516302-cuda-chonk-fp8-min-nodes-1-seqs-256-moe-triton-steps-16384-prefix-caching"
+  }
 }
