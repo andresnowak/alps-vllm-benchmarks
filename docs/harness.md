@@ -73,8 +73,8 @@ analysis can run again with `harness analyze`.
 
 | Command | What it does |
 |---|---|
-| `harness.py propose --model-profile P --scenario S --suite F --target general\|chat\|agentic\|rl\|eval --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` are optional) |
-| `harness.py loop [--set KEY=VALUE ...]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. Run it with `nohup`. See [When the loop stops](#when-the-loop-stops) |
+| `harness.py propose --model-profile P --scenario S --suite F --target general\|chat\|agentic\|rl\|eval --hypothesis "..."` | Add an experiment (`--parent RUN`, `--nodes N`, `--instructions "..."`, `--kind layer --layer FILE`, `--kind kernel`, `--sweep ROLE.SETTING=V1,V2,...` and `--rerun` (run a setup that already has a complete run again: new instruments, a noise check) are optional) |
+| `harness.py loop [--set KEY=VALUE ...] [--detach]` | Run the loop: tick, submit and analyse every `interval_s` until a budget ends. `--detach` runs it as the systemd user unit `harness-loop-<folder>`, outside the terminal, so a terminal or Rex restart does not stop it (`setsid nohup` does not survive that); its output goes to `<loop folder>/loop.log`, `systemctl --user stop harness-loop-<folder>` stops it, and a stop by a signal is recorded as the reason it ended. See [When the loop stops](#when-the-loop-stops) |
 | `harness.py config [KEY VALUE]` | List the settings, or change one |
 | `harness.py tick` | Collect, check, and print what it would submit |
 | `harness.py tick --submit [--analyze]` | The same, but submit, and analyse finished runs |

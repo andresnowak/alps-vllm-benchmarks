@@ -26,3 +26,5 @@ tools/bin/
 # Optimization harness: the ledgers are tracked, their lock files are not
 harness/.lock
 harness/*/.lock
+harness/loop.log
+harness/*/loop.log

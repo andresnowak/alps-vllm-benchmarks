@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
 
     def propose(self, **changes: object) -> str:
         with mock.patch("builtins.print"):
-            harness.propose(argparse.Namespace(command="propose", **{**PROPOSAL, "nodes": None, "parent": None, **changes}))
+            harness.propose(argparse.Namespace(command="propose", **{**PROPOSAL, "nodes": None, "parent": None, "rerun": False, **changes}))
         return f"e{len(harness.experiments()):04d}"
 
     def state(self, experiment: str) -> dict:
@@ -88,6 +88,15 @@ class HarnessTests(Base):
         with mock.patch.object(harness, "completed_runs", lambda: {key: "run-1"}):
             harness.tick(submit=True)
         self.assertEqual((self.state(experiment)["state"], self.state(experiment)["run_id"]), ("duplicate", "run-1"))
+
+    def test_a_rerun_you_ask_for_is_not_a_duplicate(self) -> None:
+        experiment = self.propose(rerun=True)
+        harness.tick(submit=False)
+        key = self.state(experiment)["key"]
+        with mock.patch.object(harness, "completed_runs", lambda: {key: "run-1"}):
+            harness.tick(submit=True)
+        self.assertEqual(self.state(experiment)["state"], "submitted")
+        self.assertTrue(self.state(experiment)["rerun"])
 
     def test_an_unknown_scenario_is_invalid(self) -> None:
         experiment = self.propose(scenario="no-such-layer")
@@ -197,7 +206,7 @@ class SettingsTests(Base):
                 mock.patch.object(harness, "run_of_job", lambda job: complete), \
                 mock.patch.object(harness, "verdict", lambda run, target: "moved the frontier"), \
                 mock.patch.object(harness, "analyze_run", lambda e: harness.append(e, "analyzed")):
-            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"]))
+            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"], detach=False))
         self.assertEqual(self.state(experiment)["state"], "analyzed")
         started, ended = [e for e in harness.events() if e["id"] == harness.LOOP]
         self.assertEqual((started["settings"]["max_analyses"], ended["reason"]), (1, "analysis budget reached (1)"))
@@ -221,7 +230,7 @@ class SettingsTests(Base):
                 mock.patch.object(harness, "run_of_job", lambda job: {"status": "complete", "run_id": f"r{job}"}), \
                 mock.patch.object(harness, "verdict", lambda run, target: "moved the frontier"), \
                 mock.patch.object(harness, "analyze_run", analyze):
-            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"]))
+            harness.loop(argparse.Namespace(set=["max_analyses=1", "interval_s=1"], detach=False))
         self.assertEqual(order, [backlog, mine])
         self.assertEqual(self.state(unsent)["state"], "queued")
         self.assertEqual(harness.events()[-1]["reason"], "analysis budget reached (1)")
@@ -235,6 +244,33 @@ class SettingsTests(Base):
         with mock.patch("builtins.print"), mock.patch.object(harness, "analyze_run", order.append):
             harness.tick(False, True, since="2025-01-01T00:00:00Z", limit=1)
         self.assertEqual(order, [new])
+
+
+class LoopLifeTests(Base):
+    def test_a_signal_ends_the_loop_with_a_record(self) -> None:
+        def killed(*args: object, **kwargs: object) -> None:
+            raise harness.Stopped("SIGTERM")
+        with mock.patch("builtins.print"), mock.patch.object(harness, "tick", killed), \
+                mock.patch.object(harness.signal, "signal"):
+            harness.loop(argparse.Namespace(set=None, detach=False))
+        self.assertEqual(harness.events()[-1]["reason"], "stopped by signal SIGTERM")
+
+    def test_detach_starts_a_user_unit_without_the_terminal_s_variables(self) -> None:
+        calls: list[list[str]] = []
+        env = {"HARNESS_DIR": "harness/x", "PATH": "/bin", "CLAUDECODE": "1", "REX_BLOCK": "b", "TERM": "xterm",
+               "BASH_FUNC_ml%%": "() { :; }", "INVOCATION_ID": "abc"}
+        with mock.patch.dict(harness.os.environ, env, clear=True), mock.patch("builtins.print"), \
+                mock.patch.object(harness.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(harness.subprocess, "run", lambda *a, **k: mock.Mock(returncode=3)), \
+                mock.patch.object(harness, "run", calls.append):
+            harness.loop(argparse.Namespace(set=None, detach=True))
+        command = calls[0]
+        self.assertEqual(command[:3], ["systemd-run", "--user", f"--unit=harness-loop-{harness.loop_config.PATH.parent.name}"])
+        self.assertIn("--setenv=HARNESS_DIR", command)
+        self.assertEqual([c for c in command if c.startswith("--setenv=")], ["--setenv=HARNESS_DIR", "--setenv=PATH"])
+        self.assertIn(f"--property=StandardOutput=append:{(harness.loop_config.PATH.parent / 'loop.log').resolve()}", command)
+        self.assertEqual(command[-1], "loop")
+        self.assertEqual(harness.events(), [])  # the unit records its own start
 
 
 class LineTests(Base):

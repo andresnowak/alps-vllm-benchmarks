@@ -14,6 +14,8 @@ import glob
 import json
 import os
 import re
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -331,8 +333,9 @@ def check(record: dict[str, Any], done: dict[str, str],
         if written:
             written.unlink()
         return "invalid", {"reason": str(error)}
-    # A kernel proposal reruns a scenario after the code changes, so it is never a duplicate.
-    if key in done and record.get("kind") != "kernel":
+    # A kernel proposal reruns a scenario after the code changes, so it is never a duplicate; neither is
+    # one you asked to run again (`propose --rerun`: new instruments, a noise check).
+    if key in done and record.get("kind") != "kernel" and not record.get("rerun"):
         return "duplicate", {"run_id": done[key]}
     # The line stop and the kernel gate apply to the agent's proposals, at proposal time.
     by_agent = record.get("by", "user") != "user" and state is not None
@@ -544,6 +547,8 @@ def adopt(args: argparse.Namespace) -> None:
 
 def propose(args: argparse.Namespace) -> None:
     fields = {k: v for k, v in vars(args).items() if k not in ("command", "func")}
+    if not fields.get("rerun"):
+        fields.pop("rerun", None)
     if fields.get("layer"):
         fields["layer"] = json.loads(Path(fields["layer"]).read_text())
     if fields.get("sweep"):
@@ -675,17 +680,56 @@ def analysed(state: dict[str, dict[str, Any]]) -> int:
     return sum(1 for r in state.values() if r["state"] == "analyzed")
 
 
+# A signal that ends the loop (SIGTERM from `systemctl --user stop`, SIGHUP): a BaseException, so a
+# tick's error handling does not swallow it, and the loop records why it ended.
+class Stopped(BaseException):
+    pass
+
+
+def stopped(signum: int, _frame: Any) -> None:
+    raise Stopped(signal.Signals(signum).name)
+
+
+# Environment variables of the terminal the detached loop does not take: its own session's, and the
+# bookkeeping systemd gives the terminal's unit. Names systemd cannot take (BASH_FUNC_ml%%) are skipped.
+TERMINAL_ONLY = ("CLAUDE", "REX_", "TERM", "SSH_", "TMUX", "_", "SHLVL", "PWD", "OLDPWD", "INVOCATION_ID",
+                 "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+# Start the loop as its own systemd user unit, outside the terminal's process tree: a terminal or
+# multiplexer restart stops everything it started (setsid included), not a unit. Linger keeps the
+# user's systemd running without a login.
+def detach() -> None:
+    unit = f"harness-loop-{loop_config.PATH.parent.name}"
+    if not shutil.which("systemd-run"):
+        raise SystemExit("systemd-run is not available here: run the loop with nohup instead")
+    if subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=False).returncode == 0:
+        raise SystemExit(f"{unit} already runs: systemctl --user stop {unit} first")
+    names = sorted(k for k in os.environ if ENV_NAME.fullmatch(k) and not k.startswith(TERMINAL_ONLY))
+    log = (loop_config.PATH.parent / "loop.log").resolve()  # systemd takes absolute paths
+    run(["systemd-run", "--user", f"--unit={unit}", "--collect", f"--working-directory={ROOT}",
+         f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}",
+         *(f"--setenv={name}" for name in names), str(ROOT / "scripts" / "harness.py"), "loop"])
+    print(f"started {unit}. Follow: tail -f {log}   Stop: systemctl --user stop {unit}")
+
+
 def loop(args: argparse.Namespace) -> None:
     if args.set:
         loop_config.save(dict(loop_config.parse(item) for item in args.set))
     running = loop_state()
     if running and running["running"]:
         raise SystemExit(f"a loop already runs (pid {running['pid']}, since {running['at']}); stop it first")
+    if getattr(args, "detach", False):
+        detach()
+        return
     config = loop_config.settings()
     with locked():
         first, since = analysed(experiments()), now()
         append(LOOP, "loop-started", pid=os.getpid(), host=socket.gethostname(), settings=config,
                analysed_before=first, instructions_sha256=canonical_sha256(instructions({})))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stopped)
     start, reason = time.time(), None
     try:
         while reason is None:
@@ -714,6 +758,8 @@ def loop(args: argparse.Namespace) -> None:
                 time.sleep(config["interval_s"])
     except KeyboardInterrupt:
         reason = "stopped by you"
+    except Stopped as signal_name:
+        reason = f"stopped by signal {signal_name}"
     with locked():
         append(LOOP, "loop-ended", reason=reason)
     print(f"[{now()}] loop ended: {reason}", flush=True)
@@ -775,6 +821,8 @@ def main() -> int:
     p.add_argument("--instructions", help="for this line: what you want; its child proposals inherit it")
     p.add_argument("--sweep", help="ROLE.SETTING=V1,V2,...: one run per value of max-num-seqs or max-num-batched-tokens "
                                    "for the prefill or decode role (or server, without PD), e.g. decode.max-num-seqs=256,512,1024")
+    p.add_argument("--rerun", action="store_true",
+                   help="run it although the same setup has a complete run (new instruments, a noise check)")
     p.set_defaults(func=propose)
     d = sub.add_parser("adopt")
     d.add_argument("run_id")
@@ -792,8 +840,10 @@ def main() -> int:
     a.add_argument("--effort")
     a.set_defaults(func=lambda a: analyze_run(a.id, a.agent, a.effort))
     sub.add_parser("status").set_defaults(func=status)
-    lp = sub.add_parser("loop", help="tick, submit and analyse until a budget ends; run it with nohup")
+    lp = sub.add_parser("loop", help="tick, submit and analyse until a budget ends")
     lp.add_argument("--set", action="append", metavar="KEY=VALUE", help="change a setting first (repeat it)")
+    lp.add_argument("--detach", action="store_true",
+                    help="run it as a systemd user unit (harness-loop-<folder>), so terminal restarts do not stop it")
     lp.set_defaults(func=loop)
     cf = sub.add_parser("config", help="list the settings, or set one")
     cf.add_argument("key", nargs="?")
