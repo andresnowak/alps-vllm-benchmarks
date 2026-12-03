@@ -33,6 +33,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import collectives
+
 # Kernel classes by name, in order; the first pattern that matches wins.
 CLASSES = (
     # dispatch/combine as whole words (DeepEP's deep_ep::...::combine), not vLLM's _combine_sampled_... prep kernel.
@@ -98,6 +100,20 @@ def busy_and_gaps(ops: list[dict[str, Any]]) -> tuple[float, list[tuple[float, f
             busy += stop - end
             end, last = stop, op
     return busy, gaps
+
+
+# The union of the operations' intervals, as sorted disjoint (starts, ends).
+def merged(ops: list[dict[str, Any]]) -> tuple[list[float], list[float]]:
+    starts: list[float] = []
+    ends: list[float] = []
+    for op in ops:  # in start order
+        start, stop = op["ts"], op["ts"] + op["dur"]
+        if ends and start <= ends[-1]:
+            ends[-1] = max(ends[-1], stop)
+        else:
+            starts.append(start)
+            ends.append(stop)
+    return starts, ends
 
 
 # Step ends (device-to-host copies; copies with no GEMM or MoE kernel between them end one step, as
@@ -188,6 +204,11 @@ def summarize_file(path: Path) -> dict[str, Any] | None:
         "compute_ms": round((total - by_class["communication"]) / 1000, 2),
         "communication_ms": round(by_class["communication"] / 1000, 2), "moe_ms": round(by_class["moe"] / 1000, 2),
         "top_kernels": [{"name": n, "pct": round(100 * t / total, 1)} for n, t in by_name.most_common(TOP)],
+        # Communication kernels (operation, start, end) and the merged intervals of all other GPU work
+        # (starts, ends) for collectives.py; summarize() drops them.
+        "_comm": [(collectives.operation(op["name"]), op["ts"], op["ts"] + op["dur"])
+                  for op in kernels if op_class(op) == "communication"],
+        "_compute": merged([op for op in ops if op_class(op) != "communication"]),
     }
 
 
@@ -199,7 +220,7 @@ def spread(values: dict[str, float]) -> dict[str, Any]:
 
 # The ranks of each window side by side: window k of a role (decode, prefill, single) is the k-th
 # trace of each of its ranks, in file-name (time) order.
-def compare_ranks(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def compare_ranks(traces: list[dict[str, Any]], raw: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     by_rank: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for trace in traces:
         role = Path(trace["file"]).parent.parent.name.split("-node")[0]
@@ -208,7 +229,9 @@ def compare_ranks(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for (role, _), mine in sorted(by_rank.items()):
         for index, trace in enumerate(sorted(mine, key=lambda t: Path(t["file"]).name)):
             windows.setdefault((role, index), []).append(trace)
-    rows = []
+    rows: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    clocks: list[tuple[dict[str, float], str]] = []
+    sink = raw if raw is not None else []
     for (role, index), ranks in sorted(windows.items()):
         if len(ranks) < 2:
             continue
@@ -226,15 +249,32 @@ def compare_ranks(traces: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if len(peers) > 1:
             row["compute"] = spread({t["rank"]: t["compute_ms"] for t in peers})
             row["moe"] = spread({t["rank"]: t["moe_ms"] for t in peers}) if any(t["moe_ms"] for t in peers) else None
-        rows.append(row)
-    return rows
+        # Communication split into transfer and wait (collectives.py); the pipeline comes after all
+        # windows, as a window without a cross-node collective takes another window's clock.
+        found, clock, clock_from = collectives.group_collectives(ranks, sink, {"role": role, "window": index})
+        if found:
+            row["collectives"] = found
+        if clock:
+            clocks.append((clock, f"{clock_from}, window {index}"))
+        rows.append((row, ranks))
+    for row, ranks in rows:
+        clock, clock_from = next(((c, f) for c, f in clocks if f.endswith(f"window {row['window']}")), clocks[0] if clocks else (None, None))
+        if found := collectives.pipeline(ranks, sink, {"role": row["role"], "window": row["window"]}, clock, clock_from):
+            row["pipeline"] = found
+    return [row for row, _ in rows]
 
-def summarize(directory: Path) -> dict[str, Any]:
+
+# The summary, and one row per matched collective or PP transfer (`instances`, for collectives.jsonl).
+def summarize(directory: Path, instances: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     files = sorted(p for p in directory.rglob("*") if p.name.endswith((".pt.trace.json", ".pt.trace.json.gz")))
     traces = [s for s in map(summarize_file, files) if s]
+    windows = compare_ranks(traces, instances)
+    for trace in traces:
+        trace.pop("_comm", None)
+        trace.pop("_compute", None)
     return {
         # The rank comparison first: the analysis agent reads only the start of a long summary.
-        "windows": compare_ranks(traces), "classes": dict(CLASSES) | {COPY: "gpu_memcpy and gpu_memset events"},
+        "windows": windows, "classes": dict(CLASSES) | {COPY: "gpu_memcpy and gpu_memset events"},
         "gap_us": GAP_US, "traces": traces,
         "note": "busy = some kernel, copy or memset running on the GPU (any stream); kernel_time_pct shares sum "
                 "operation durations (copies and memsets as `copy`), "
@@ -243,7 +283,16 @@ def summarize(directory: Path) -> dict[str, Any]:
                 "ranks waiting for a slow one, shows as communication, not idle. Files of one rank are its windows "
                 "in time order. windows: per role and window, compute (non-communication kernel time) and MoE time "
                 "of the slowest of the ranks that must keep pace (max / mean, 1.0 even), each rank's share of time "
-                "in communication (waiting included), and with pipeline stages each stage's compute. idle_gaps: "
+                "in communication (waiting included), and with pipeline stages each stage's compute. "
+                "collectives (per TP or DP/EP group and operation): the same collective matched on every rank by "
+                "its end time; wait_ms per rank = time spinning until the last rank arrived (overlapped_share = the "
+                "part of it other kernels kept the GPU busy: a side-stream collective overlaps compute, one on "
+                "the compute stream blocks it), transfer_ms = from the "
+                "last arrival to the end (the data movement), last = how often each rank arrived last (the "
+                "straggler), unmatched = kernels cut off by the window, clock_offsets_us when the group spans nodes. "
+                "pipeline (per stage pair): SendRecv pairs; receiver_wait = the stage waiting for the one before "
+                "it (the bubble), sender_wait = back-pressure from the next stage. Every instance, per rank, is in "
+                "collectives.jsonl next to this file. idle_gaps: "
                 "gaps of at least gap_us; between_steps = after a step's device-to-host copy, before the next forward "
                 "pass (the GPU waits for the CPU); window_start = before the window's first forward pass (the profiler "
                 "started mid-step; not a steady-state cost); window_end = after the window's last step (the profiler "
@@ -259,9 +308,13 @@ def main() -> int:
     parser.add_argument("directory", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    summary = json.dumps(summarize(args.directory), indent=1)
+    instances: list[dict[str, Any]] = []
+    summary = json.dumps(summarize(args.directory, instances), indent=1)
     if args.output:
         args.output.write_text(summary + "\n")
+        # Every matched collective and PP transfer, per rank (start, end in us), for full analysis.
+        (args.output.parent / "collectives.jsonl").write_text(
+            "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in instances))
     else:
         print(summary)
     return 0

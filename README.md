@@ -689,6 +689,21 @@ communication: `compute` and `moe` give the slowest rank and its compute over th
 uneven requests across DP engines: each engine's running and waiting requests and KV use, and
 `server_dp_imbalance` in `summary.tsv` (the busiest engine's mean running requests over the mean).
 
+Collective kernels spin until every rank of their group has arrived, so their time mixes waiting
+with data movement. `scripts/collectives.py` matches each collective across the ranks of its group
+(TP when TP > 1, else DP/EP; a broadcast spans every rank) by its end time and splits it: a rank's
+wait is from its own start to the last rank's start, the transfer is from the last start to the
+end. Per window, `collectives` gives per group and operation each rank's wait, the transfer, how
+often each rank arrived last (the straggler), and `overlapped_share`, the part of the waiting during
+which other kernels kept the GPU busy (a collective on a side stream overlaps compute; one on the
+compute stream blocks it). `pipeline` pairs the send/receive kernels of neighbouring PP stages: the
+receiver's wait is the stage waiting for the one before it (the bubble), the sender's wait is
+back-pressure from the next stage, and `latency_us` is the usual delay from send end to receive
+end. Across nodes, the clocks are aligned on a collective that spans nodes and ends together (a
+broadcast or a cross-node DP/EP collective), from another window if this one has none; the offsets
+and their source are in the summary. Every matched instance, with each rank's start and end, is in
+`collectives.jsonl` next to `summary.json`.
+
 For HBM bandwidth, SM and tensor-core activity and NVLink traffic, run a profiling job with
 `+nsys+nsys-gpu-metrics`: Nsight Systems wraps the servers and records one 5 s window on the
 highest-load point. Idle nsys adds 7-9% TTFT, so compare speed only between runs without it.

@@ -173,7 +173,7 @@ What the agent gets:
 |---|---|
 | Your instructions | `harness/instructions.md` and the line's `--instructions` |
 | The run | manifest, `summary.tsv`, raw results, logs, model checkpoint |
-| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`; a peak window, and a drain window for RL steps and eval passes, opened on the server's gauges), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage) and the idle gaps of each rank (histogram from 5 µs; kind: between steps, inside a step, before a collective or PP transfer, window start or end, server idle; the longest with the operation before and after and their step); the raw traces (one Chrome trace per rank and window) to analyse further; with the nsys layers also `nsys-summary.json` and each report's SQLite |
+| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`; a peak window, and a drain window for RL steps and eval passes, opened on the server's gauges), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage) and the idle gaps of each rank (histogram from 5 µs; kind: between steps, inside a step, before a collective or PP transfer, window start or end, server idle; the longest with the operation before and after and their step); collectives split into wait and transfer per group (straggler counts, the part of the waiting that overlaps compute) and the PP stages' send/receive waits (`collectives.py`), with every instance in `collectives.jsonl`; the raw traces (one Chrome trace per rank and window) to analyse further; with the nsys layers also `nsys-summary.json` and each report's SQLite |
 | Server state | queue, prefill and decode times; running and waiting requests; KV use; tokens per step; preemptions; prefix cache hit rate (`server_prefix_cache_hit_rate`, also per point in the manifest); per DP engine, and `server_dp_imbalance` |
 | Frontier position | `frontier.py` |
 | History | every experiment with its verdict; the lineage of parent runs with their notes |
@@ -263,7 +263,7 @@ Paths are stored as `{root_env, default_root, path}`, so you can move a folder a
 | `scripts/harness_agent.py`, `scripts/harness-analysis-prompt.md` | agent models, prompt, answer check |
 | `scripts/frontier.py` | frontier and verdict |
 | `scripts/quality.py`, `scripts/make-quality-set.py`, `benchmarks/quality.tsv` | output check, its request file, a check-only suite |
-| `scripts/profiling.py`, `scripts/trace_summary.py` | profile windows and their summary |
+| `scripts/profiling.py`, `scripts/trace_summary.py`, `scripts/collectives.py` | profile windows, their summary, and the collective and pipeline split |
 | `scripts/server_metrics.py`, `scripts/validity.py`, `scripts/failures.py` | server state, validity flags, failure classes |
 | `.agents/skills/benchmarking`, `.agents/skills/diagnosis` | what the agent knows |
 
