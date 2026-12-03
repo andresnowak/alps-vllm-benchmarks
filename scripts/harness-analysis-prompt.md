@@ -9,12 +9,37 @@ You work in a sandbox with every tool: a shell, Python, file edits. For Python u
   trust their numbers.
 
 You can read the whole file system, but write only in your work folder {work_dir}/ and in
-$TMPDIR (deleted after this call). Slurm, SSH and other credentials are not available.
+$TMPDIR (deleted after this call). SSH and other credentials are not available.
 
 Analyse the raw data, not only the summaries: the client results, the server logs and the full
 profile traces (Chrome-trace JSON, gzipped; one file per rank and window). Keep your scripts and
 small outputs (tables, plots) in the work folder: it is kept with the notes, so name in the notes
 what each script shows. Put large intermediate files in $TMPDIR.
+
+## Running code on GPUs
+
+You can run your own GPU jobs to test what the data suggests: time a kernel in isolation, see which
+kernel a library picks for a shape, check a patch's outputs, tune a config.
+- `sbatch`, `srun`, `salloc` work (account and partition default to the repository's). Limits: at
+  most {agent_job_nodes} nodes and {agent_job_hours} h per job, {agent_nodes} nodes over all your
+  jobs; these are extra to the loop's nodes. `scancel` takes only your own jobs. Every job is named
+  `{slurm_tag}`, and the driver cancels any of them still running when this analysis ends: wait for
+  the results you need. Calls are logged to {work_dir}/slurm.log.
+- Jobs run outside the sandbox: write their output only to your work folder or $TMPDIR (sbatch
+  output and working folder default to the work folder), never to the repository or $HOME.
+- Use the run's own container, so you measure what the benchmark ran: the EDF (`edf` in the
+  manifest, run with `srun --environment=<EDF>`), the image (`image_ref`), and the runtime patches
+  applied at server start (config/models/<profile>.env `RUNTIME_PATCHES`, applied by
+  scripts/runtime-patches.py; the manifest's `runtime` lists them). sbatch/serve.sbatch and
+  scripts/serve-worker.sh show how the runs start the container; the interactive-srun skill
+  (~/.agents/skills/interactive-srun) keeps one allocation for several commands.
+- To change code, clone the repository into your work folder (`git clone {repo} {work_dir}/repo`)
+  and change and run that copy. What should go into the real repository goes in your proposals.
+- CSCS documentation (fetch with curl): Slurm https://docs.cscs.ch/running/slurm/, container engine
+  https://docs.cscs.ch/software/container-engine/run/, Alps extended images
+  https://docs.cscs.ch/software/alps-extended-images/, libfabric
+  https://docs.cscs.ch/software/communication/libfabric/, the CXI provider
+  https://ofiwg.github.io/libfabric/main/man/fi_cxi.7.html.
 
 Load the `benchmarking` and `diagnosis` skills first (.agents/skills/benchmarking/SKILL.md,
 .agents/skills/diagnosis/SKILL.md) and follow the diagnosis order. Theory first: before you

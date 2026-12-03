@@ -191,15 +191,33 @@ without the sandbox.
 | Run | bash, `uv run --with <packages> python` (pandas, duckdb, matplotlib, ...), its own scripts, checked with `uvx ruff` and `uvx ty` (uv's tool folder and ruff's cache are in its scratch folder) |
 | Write | its work folder `notes/<run>/analysis/<experiment>/` (kept: its scripts and small outputs, named in the notes), and a scratch folder (`$TMPDIR`, under `$SCRATCH/tmp/harness-agent/`, deleted after the call) |
 | Also writable | what its CLI and `uv` must update: `~/.pi/agent` or `~/.claude` (logins, locks, sessions) and the uv cache. The parts that hold code (Pi extensions, Claude plugins) stay read-only, so nothing written there runs in a later session |
-| Read-only | the repository, `$HOME`, and scratch outside the folders above |
-| Hidden | the Slurm credential socket (no `sbatch`, `scancel`, `srun`, `squeue`), SSH keys, `gh`, `.netrc`, git credentials, the Hugging Face token, every loop's `instructions.md` |
+| Read-only | the repository (it can `git clone` it into its work folder and change that copy), `$HOME`, and scratch outside the folders above |
+| Slurm | its own GPU jobs, to test what the data suggests (time a kernel, check a patch), in the run's container. `sbatch`, `srun`, `salloc` and `scancel` are wrappers (`scripts/agent-slurm/`) first on its PATH, see below |
+| Hidden | SSH keys, `gh`, `.netrc`, git credentials, the Hugging Face token, every loop's `instructions.md` |
 | Off | your Pi extensions and skills (`--no-extensions --no-skills --no-mcp`; the two skills come with `--skill`), MCP servers and claude.ai connectors |
 | Processes | its own PID namespace: it cannot see or stop the loop, jobs or your other processes |
-| Network | on, for its model API |
+| Network | on, for its model API and the CSCS documentation (`curl`) |
 
-The harness still decides what runs on the cluster. Proposals go through the ledger and its rules
-(node budget, approval, output check, kernel gate). Limits per call: `TIMEOUT` (60 min) and
-`MAX_TURNS` (150, Claude Code).
+The agent's own Slurm jobs have two guardrails (`scripts/agent-slurm/agent_slurm.py`):
+
+- **Size and time:** at most `agent_job_nodes` nodes (default 2) and `agent_job_hours` hours
+  (default 2) per job, and `agent_nodes` nodes (default 4) over all its jobs. These nodes are extra to
+  the loop's (`max_loop_nodes`); your total (`max_user_nodes`) still holds. A job without `--time` gets
+  the hour limit, without `--nodes` one node, without account or partition those of
+  `sbatch/serve.sbatch`. After `sbatch`, the job Slurm made is checked again and cancelled if it
+  breaks a limit.
+- **Own jobs only:** every job is named `agent-<loop folder>-<experiment>`. `scancel` takes only job ids
+  with that name, and `srun --jobid` only goes into such an allocation.
+
+`sbatch` output and working folder default to the work folder; the jobs run outside the sandbox, so
+the prompt tells the agent to write only there and to `$TMPDIR`. Each call is logged to the work
+folder's `slurm.log`, and the driver cancels the analysis's jobs that still run when it ends. Audit
+them with `sacct --name='agent-*'`. The guardrails catch mistakes; they do not stop a deliberate
+bypass, since the real commands stay on the system.
+
+Proposals still go through the ledger and its rules (node budget, approval, output check, kernel
+gate). Limits per call: `TIMEOUT` (3 h, so it can wait for one of its jobs) and `MAX_TURNS` (150,
+Claude Code).
 
 ## Judging a run
 

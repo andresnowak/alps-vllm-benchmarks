@@ -50,6 +50,8 @@ class AnswerTests(unittest.TestCase):
             self.assertIn(pair, pairs)
         self.assertTrue(any(b.endswith("instructions.md") for a, b in pairs if a == "/dev/null"))
         self.assertIn("--unshare-pid", prefix)
+        self.assertTrue(prefix[prefix.index("PATH") + 1].startswith(str(ha.SLURM_WRAPPERS)))  # Slurm through the wrappers
+        self.assertNotIn("/run/munge", prefix)
         for name in ("UV_TOOL_DIR", "RUFF_CACHE_DIR"):  # uvx and ruff write to scratch, not $HOME or the repo
             self.assertTrue(prefix[prefix.index(name) + 1].startswith(str(scratch)))
 

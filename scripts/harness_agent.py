@@ -41,13 +41,15 @@ AGENTS = {
 CLAUDE_TOOLS = ("Bash", "Read", "Write", "Edit", "Grep", "Glob")
 PI_TOOLS = "read,bash,edit,write,grep,find,ls"
 MAX_TURNS = 150
-TIMEOUT = 3600
+TIMEOUT = 3 * 3600  # long enough to wait for one of its own GPU jobs (agent_job_hours) and read it
 HOME = Path.home()
-# Hidden in the sandbox: Slurm's credential socket (no sbatch, scancel or srun) and credentials.
-HIDDEN = ("/run/munge", HOME / ".ssh", HOME / ".config/gh", HOME / ".netrc", HOME / ".git-credentials",
+# Hidden in the sandbox: credentials it does not need. Slurm stays reachable through SLURM_WRAPPERS.
+HIDDEN = (HOME / ".ssh", HOME / ".config/gh", HOME / ".netrc", HOME / ".git-credentials",
           HOME / ".huggingface", Path(os.environ.get("HF_HOME", HOME / ".cache/huggingface")) / "token")
 # What each CLI must write (sessions, locks, token refresh), with the parts that hold code (Pi
 # extensions, Claude plugins) kept read-only, so nothing planted there runs in a later session.
+# sbatch, srun, salloc and scancel with the agent's guardrails (size, time, own jobs only), first on its PATH.
+SLURM_WRAPPERS = ROOT / "scripts" / "agent-slurm"
 CLI_STATE = {"pi": ((HOME / ".pi/agent",), ("extensions", "agents", "bin", "npm", "git", "themes", "sessions")),
              "claude": ((HOME / ".claude", HOME / ".claude.json"), ("plugins", "dev-mods", "ide", "daemon", "jobs", "backups"))}
 KINDS = ("benchmark", "layer", "kernel")
@@ -160,7 +162,9 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         logs_dir=logs_dir(manifest),
         profiles=(f"{root_dir(profiles['dir'])} ({profiles['profiler']}; windows: "
                   f"{json.dumps(profiles['windows'])})" if profiles else "none for this run"),
-        notes_dir=notes_dir, work_dir=work_dir(manifest, experiment["id"]), notes=f"\n{notes_file.read_text()}" if notes_file.is_file() else "(none yet)",
+        notes_dir=notes_dir, work_dir=work_dir(manifest, experiment["id"]),
+        slurm_tag=slurm_tag(work_dir(manifest, experiment["id"])), repo=ROOT, agent_job_nodes=config["agent_job_nodes"],
+        agent_job_hours=config["agent_job_hours"], agent_nodes=config["agent_nodes"], notes=f"\n{notes_file.read_text()}" if notes_file.is_file() else "(none yet)",
         frontier=json.dumps(frontier, indent=1)[:20000],
         model_profiles=names(ROOT / "config/models", "*.json"), layers=names(ROOT / "config/scenarios", "*.json"),
         suites=", ".join(sorted(f"benchmarks/{p.name}" for p in (ROOT / "benchmarks").glob("*.tsv"))),
@@ -177,8 +181,9 @@ def work_dir(manifest: dict[str, Any], experiment: str) -> Path:
 
 
 # The bubblewrap prefix: the file system read-only except `writable`, the CLI's state and uv's cache;
-# HIDDEN and the loops' instructions masked; own PID namespace; network shared (the model API).
-def sandbox(cli: str, writable: list[Path], scratch: Path) -> list[str]:
+# HIDDEN and the loops' instructions masked; own PID namespace; network shared (the model API);
+# `env` set inside, and the Slurm wrappers first on PATH.
+def sandbox(cli: str, writable: list[Path], scratch: Path, env: dict[str, str] | None = None) -> list[str]:
     if not shutil.which("bwrap"):
         raise RuntimeError("bwrap is not installed: the analysis agent runs only inside its sandbox")
     state, read_only = CLI_STATE[cli]
@@ -199,6 +204,8 @@ def sandbox(cli: str, writable: list[Path], scratch: Path) -> list[str]:
     for name, path in (("TMPDIR", scratch), ("XDG_CACHE_HOME", scratch / "cache"), ("UV_TOOL_DIR", scratch / "uv-tools"),
                        ("UV_TOOL_BIN_DIR", scratch / "uv-tools" / "bin"), ("RUFF_CACHE_DIR", scratch / "ruff-cache")):
         args += ["--setenv", name, str(path)]
+    for name, value in {**(env or {}), "PATH": f"{SLURM_WRAPPERS}{os.pathsep}{os.environ.get('PATH', '')}"}.items():
+        args += ["--setenv", name, value]
     return [*args, "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
             "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session", "--chdir", str(ROOT)]
 
@@ -265,7 +272,37 @@ def validate(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-# One sandboxed agent call: `work` is its writable folder (kept), the scratch folder is deleted after.
+# The name of an analysis's own Slurm jobs: agent-<loop folder>-<experiment>.
+def slurm_tag(work: Path) -> str:
+    return f"agent-{loop_config.PATH.parent.name}-{work.name}"
+
+
+# The account and partition the repository's jobs use (sbatch/serve.sbatch), for the agent's jobs.
+def slurm_defaults() -> dict[str, str]:
+    found = dict(re.findall(r"^#SBATCH --(account|partition)=(\S+)", (ROOT / "sbatch/serve.sbatch").read_text(), re.MULTILINE))
+    return {f"AGENT_SLURM_{key.upper()}": value for key, value in found.items()}
+
+
+# What the Slurm wrappers enforce for one analysis (agent-slurm/agent_slurm.py). The agent's nodes
+# are extra to the loop's (max_loop_nodes); the user's total (max_user_nodes) still holds.
+def slurm_env(work: Path) -> dict[str, str]:
+    config = settings()
+    return {"AGENT_SLURM_TAG": slurm_tag(work), "AGENT_SLURM_JOB_NODES": str(config["agent_job_nodes"]),
+            "AGENT_SLURM_JOB_HOURS": str(config["agent_job_hours"]), "AGENT_SLURM_NODES": str(config["agent_nodes"]),
+            "AGENT_SLURM_USER_NODES": str(config["max_user_nodes"]), "AGENT_SLURM_WORK": str(work),
+            "AGENT_SLURM_LOG": str(work / "slurm.log"), **slurm_defaults()}
+
+
+# Cancel the analysis's jobs that still run or wait when it ends: nothing it started outlives it.
+def cancel_jobs(tag: str) -> None:
+    listed = subprocess.run(["squeue", "-h", "-u", os.environ.get("USER", ""), "--name", tag, "-o", "%i"],
+                            capture_output=True, text=True, check=False).stdout.split()
+    if listed:
+        subprocess.run(["scancel", *listed], check=False)
+
+
+# One sandboxed agent call: `work` is its writable folder (kept), the scratch folder is deleted after,
+# and its own Slurm jobs are cancelled.
 def analyze(agent: str, text: str, effort: str, dirs: list[str], work: Path) -> dict[str, Any]:
     check_available(agent)
     work = work.resolve()
@@ -273,11 +310,12 @@ def analyze(agent: str, text: str, effort: str, dirs: list[str], work: Path) -> 
     scratch = Path(os.environ.get("SCRATCH", "/tmp")) / "tmp" / "harness-agent" / f"{work.parent.parent.name}-{work.name}-{os.getpid()}"
     (scratch / "cache").mkdir(parents=True, exist_ok=True)
     try:
-        prefix = sandbox(AGENTS[agent]["cli"], [work], scratch)
+        prefix = sandbox(AGENTS[agent]["cli"], [work], scratch, slurm_env(work))
         done = subprocess.run([*prefix, *command(agent, text, effort, [*dirs, str(work)])], check=False, capture_output=True,
                               text=True, timeout=TIMEOUT, cwd=ROOT, stdin=subprocess.DEVNULL)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        cancel_jobs(slurm_tag(work))
     if done.returncode:
         raise RuntimeError(f"{AGENTS[agent]['cli']} exited {done.returncode}: {(done.stderr or done.stdout)[-500:]}")
     return validate(answer(agent, done.stdout))
