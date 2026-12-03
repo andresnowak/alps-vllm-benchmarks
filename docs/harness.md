@@ -188,7 +188,7 @@ without the sandbox.
 | | In the sandbox |
 |---|---|
 | Read | the whole file system: results, logs, raw traces, the repository, other loops' ledgers |
-| Run | bash, `uv run --with <packages> python` (pandas, duckdb, matplotlib, ...), its own scripts |
+| Run | bash, `uv run --with <packages> python` (pandas, duckdb, matplotlib, ...), its own scripts, checked with `uvx ruff` and `uvx ty` (uv's tool folder and ruff's cache are in its scratch folder) |
 | Write | its work folder `notes/<run>/analysis/<experiment>/` (kept: its scripts and small outputs, named in the notes), and a scratch folder (`$TMPDIR`, under `$SCRATCH/tmp/harness-agent/`, deleted after the call) |
 | Also writable | what its CLI and `uv` must update: `~/.pi/agent` or `~/.claude` (logins, locks, sessions) and the uv cache. The parts that hold code (Pi extensions, Claude plugins) stay read-only, so nothing written there runs in a later session |
 | Read-only | the repository, `$HOME`, and scratch outside the folders above |

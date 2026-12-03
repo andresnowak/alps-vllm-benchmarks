@@ -195,8 +195,11 @@ def sandbox(cli: str, writable: list[Path], scratch: Path) -> list[str]:
             args += ["--tmpfs", str(path)]
         elif path.exists():
             args += ["--ro-bind", "/dev/null", str(path)]
-    return [*args, "--setenv", "TMPDIR", str(scratch), "--setenv", "XDG_CACHE_HOME", str(scratch / "cache"),
-            "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
+    # uv's tool folder and ruff's cache would land in $HOME and the repository: point them at scratch.
+    for name, path in (("TMPDIR", scratch), ("XDG_CACHE_HOME", scratch / "cache"), ("UV_TOOL_DIR", scratch / "uv-tools"),
+                       ("UV_TOOL_BIN_DIR", scratch / "uv-tools" / "bin"), ("RUFF_CACHE_DIR", scratch / "ruff-cache")):
+        args += ["--setenv", name, str(path)]
+    return [*args, "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
             "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session", "--chdir", str(ROOT)]
 
 

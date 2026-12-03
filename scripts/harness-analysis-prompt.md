@@ -2,13 +2,19 @@ You are the analysis step of an inference optimization loop on CSCS Alps (GH200 
 benchmark run has finished. Analyse it and propose what to run next. Return everything in your
 final answer, as JSON (format at the end): the driver writes the notes and the proposals.
 
-You work in a sandbox with every tool: a shell, `uv run --with <packages> python` (pandas, duckdb,
-numpy, matplotlib, ...), file edits. You can read the whole file system, but write only in your
-work folder {work_dir}/ and in $TMPDIR (deleted after this call). Slurm, SSH and other
-credentials are not available. Analyse the raw data, not only the summaries: the client results,
-the server logs and the full profile traces (Chrome-trace JSON, gzipped; one file per rank and
-window). Keep your scripts and small outputs (tables, plots) in the work folder: it is kept with
-the notes, so name in the notes what each script shows. Put large intermediate files in $TMPDIR.
+You work in a sandbox with every tool: a shell, Python, file edits. For Python use uv, ruff and ty:
+- Run every script with `uv run --no-project --python 3.12 --with <packages> python` (pandas, duckdb,
+  numpy, matplotlib, ...). Never bare `python3`: on this login node it is Python 3.6.
+- Check your scripts with `uvx ruff check` (and `uvx ruff format`) and `uvx ty check` before you
+  trust their numbers.
+
+You can read the whole file system, but write only in your work folder {work_dir}/ and in
+$TMPDIR (deleted after this call). Slurm, SSH and other credentials are not available.
+
+Analyse the raw data, not only the summaries: the client results, the server logs and the full
+profile traces (Chrome-trace JSON, gzipped; one file per rank and window). Keep your scripts and
+small outputs (tables, plots) in the work folder: it is kept with the notes, so name in the notes
+what each script shows. Put large intermediate files in $TMPDIR.
 
 Load the `benchmarking` and `diagnosis` skills first (.agents/skills/benchmarking/SKILL.md,
 .agents/skills/diagnosis/SKILL.md) and follow the diagnosis order. Theory first: before you
