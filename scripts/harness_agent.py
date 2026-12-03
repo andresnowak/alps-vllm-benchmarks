@@ -1,16 +1,25 @@
 """The analysis step of the loop: one agent call per finished run (harness.py analyze / tick --analyze).
 
 The agent gets the run, its frontier position and what it may propose (scripts/
-harness-analysis-prompt.md), reads files with read-only tools, and answers with JSON: the notes
-for the run's NOTES.md, a verdict, the bottleneck class, and at most two proposals. It changes no
-file; the driver writes the notes and adds the proposals to the ledger. The agent runs through
-Claude Code (`claude -p`) or Pi (`pi -p`); AGENTS lists the models.
+harness-analysis-prompt.md), and answers with JSON: the notes for the run's NOTES.md, a verdict,
+the bottleneck class, and at most two proposals; the driver writes the notes and adds the proposals
+to the ledger. The agent runs through Claude Code (`claude -p`) or Pi (`pi -p`); AGENTS lists the
+models.
+
+It has every tool (shell, Python through uv, file edits) inside a bubblewrap sandbox (`sandbox`):
+it reads the whole file system, but writes only in its work folder (notes/<run>/analysis/<id>/,
+kept with the notes so a person sees how it reached its verdict), in a scratch folder deleted after
+the call, and in what its CLI and uv must update. Slurm (the munge socket), SSH keys and other
+credentials are hidden, so is every loop's instructions.md (its own comes in the prompt), and it
+sees no process outside the sandbox. It reaches the network for its model API.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -28,15 +37,19 @@ AGENTS = {
     "sol-6.2": {"cli": "pi", "model": "openai-codex/gpt-6.2-sol"},
     "luna-6": {"cli": "pi", "model": "openai-codex/gpt-6-luna"},
 }
-# Read-only tools: Claude Code permission rules, Pi tool names.
-CLAUDE_TOOLS = ("Read", "Grep", "Glob", "Bash(ls:*)", "Bash(du:*)", "Bash(head:*)", "Bash(zcat:*)")
-# Every agent may read the other loops' folders (the prompt lists their ledgers) but follows only
-# its own loop's instructions, which come in the prompt: Claude Code is denied the instruction
-# files; Pi has no per-file rules, so for Pi it is a rule in the prompt.
-CLAUDE_DENIED = ("Read(./harness/**/instructions.md)", "Bash(head:*instructions.md*)")
-PI_TOOLS = "read,grep,find,ls"
-MAX_TURNS = 80
-TIMEOUT = 1800
+# Every tool: the sandbox, not the tool list, decides what the agent can change.
+CLAUDE_TOOLS = ("Bash", "Read", "Write", "Edit", "Grep", "Glob")
+PI_TOOLS = "read,bash,edit,write,grep,find,ls"
+MAX_TURNS = 150
+TIMEOUT = 3600
+HOME = Path.home()
+# Hidden in the sandbox: Slurm's credential socket (no sbatch, scancel or srun) and credentials.
+HIDDEN = ("/run/munge", HOME / ".ssh", HOME / ".config/gh", HOME / ".netrc", HOME / ".git-credentials",
+          HOME / ".huggingface", Path(os.environ.get("HF_HOME", HOME / ".cache/huggingface")) / "token")
+# What each CLI must write (sessions, locks, token refresh), with the parts that hold code (Pi
+# extensions, Claude plugins) kept read-only, so nothing planted there runs in a later session.
+CLI_STATE = {"pi": ((HOME / ".pi/agent",), ("extensions", "agents", "bin", "npm", "git", "themes", "sessions")),
+             "claude": ((HOME / ".claude", HOME / ".claude.json"), ("plugins", "dev-mods", "ide", "daemon", "jobs", "backups"))}
 KINDS = ("benchmark", "layer", "kernel")
 TARGETS = ("general", "chat", "agentic", "rl", "rl-agentic", "eval")
 PROPOSAL = {"target": TARGETS, "model_profile": str, "scenario": str, "suite": str, "hypothesis": str, "kind": KINDS}
@@ -146,7 +159,7 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
         logs_dir=logs_dir(manifest),
         profiles=(f"{root_dir(profiles['dir'])} ({profiles['profiler']}; windows: "
                   f"{json.dumps(profiles['windows'])})" if profiles else "none for this run"),
-        notes_dir=notes_dir, notes=f"\n{notes_file.read_text()}" if notes_file.is_file() else "(none yet)",
+        notes_dir=notes_dir, work_dir=work_dir(manifest, experiment["id"]), notes=f"\n{notes_file.read_text()}" if notes_file.is_file() else "(none yet)",
         frontier=json.dumps(frontier, indent=1)[:20000],
         model_profiles=names(ROOT / "config/models", "*.json"), layers=names(ROOT / "config/scenarios", "*.json"),
         suites=", ".join(sorted(f"benchmarks/{p.name}" for p in (ROOT / "benchmarks").glob("*.tsv"))),
@@ -157,15 +170,45 @@ def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[
     )
 
 
+# The agent's writable folder for one analysis: its scripts and small outputs, kept with the notes.
+def work_dir(manifest: dict[str, Any], experiment: str) -> Path:
+    return notes_folder(manifest) / "analysis" / experiment
+
+
+# The bubblewrap prefix: the file system read-only except `writable`, the CLI's state and uv's cache;
+# HIDDEN and the loops' instructions masked; own PID namespace; network shared (the model API).
+def sandbox(cli: str, writable: list[Path], scratch: Path) -> list[str]:
+    if not shutil.which("bwrap"):
+        raise RuntimeError("bwrap is not installed: the analysis agent runs only inside its sandbox")
+    state, read_only = CLI_STATE[cli]
+    uv_cache = [Path(os.environ["UV_CACHE_DIR"])] if os.environ.get("UV_CACHE_DIR") else []
+    args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for path in [*writable, scratch, *state, *uv_cache]:
+        if path.exists():  # bwrap takes absolute paths
+            args += ["--bind", str(path.resolve()), str(path.resolve())]
+    for name in read_only:
+        if (state[0] / name).exists():
+            args += ["--ro-bind", str(state[0] / name), str(state[0] / name)]
+    for path in [*map(Path, HIDDEN), *(ROOT / "harness").glob("**/instructions.md")]:
+        if path.is_dir():
+            args += ["--tmpfs", str(path)]
+        elif path.exists():
+            args += ["--ro-bind", "/dev/null", str(path)]
+    return [*args, "--setenv", "TMPDIR", str(scratch), "--setenv", "XDG_CACHE_HOME", str(scratch / "cache"),
+            "--setenv", "ENABLE_CLAUDEAI_MCP_SERVERS", "false",
+            "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session", "--chdir", str(ROOT)]
+
+
 def command(agent: str, text: str, effort: str, dirs: list[str] = ()) -> list[str]:
     spec = AGENTS[agent]
     if spec["cli"] == "claude":
         return ["claude", "-p", text, "--model", spec["model"], "--effort", effort, "--output-format", "json",
-                "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk", "--max-turns", str(MAX_TURNS),
-                *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS, "--disallowedTools", *CLAUDE_DENIED]
+                "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk",
+                "--max-turns", str(MAX_TURNS), "--strict-mcp-config",
+                *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS]
     skills = [arg for name in SKILLS for arg in ("--skill", str(ROOT / ".agents/skills" / name))]
     return ["pi", "-p", "--model", spec["model"], "--thinking", effort, "--tools", PI_TOOLS, "--no-session",
-            *skills, text]
+            "--no-extensions", "--no-skills", "--no-mcp", *skills, text]
 
 
 # Pi lists the models it can reach; refuse one it does not, instead of falling back to another.
@@ -218,10 +261,19 @@ def validate(result: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def analyze(agent: str, text: str, effort: str, dirs: list[str] = ()) -> dict[str, Any]:
+# One sandboxed agent call: `work` is its writable folder (kept), the scratch folder is deleted after.
+def analyze(agent: str, text: str, effort: str, dirs: list[str], work: Path) -> dict[str, Any]:
     check_available(agent)
-    done = subprocess.run(command(agent, text, effort, dirs), check=False, capture_output=True, text=True, timeout=TIMEOUT, cwd=ROOT,
-                          stdin=subprocess.DEVNULL)
+    work = work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    scratch = Path(os.environ.get("SCRATCH", "/tmp")) / "tmp" / "harness-agent" / f"{work.parent.parent.name}-{work.name}-{os.getpid()}"
+    (scratch / "cache").mkdir(parents=True, exist_ok=True)
+    try:
+        prefix = sandbox(AGENTS[agent]["cli"], [work], scratch)
+        done = subprocess.run([*prefix, *command(agent, text, effort, [*dirs, str(work)])], check=False, capture_output=True,
+                              text=True, timeout=TIMEOUT, cwd=ROOT, stdin=subprocess.DEVNULL)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     if done.returncode:
         raise RuntimeError(f"{AGENTS[agent]['cli']} exited {done.returncode}: {(done.stderr or done.stdout)[-500:]}")
     return validate(answer(agent, done.stdout))

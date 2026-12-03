@@ -3,16 +3,19 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import harness
 import harness_agent as ha
 from test_harness import Base
+
+import harness
 
 PROPOSAL = {"target": "general", "model_profile": "chonk-fp8", "scenario": "min-nodes-1+moe-triton+eplb",
             "suite": "benchmarks/standard-mixed.tsv", "nodes": None, "hypothesis": "EPLB balances real text",
@@ -22,11 +25,31 @@ ANSWER = {"notes": "Looked at: x.", "verdict": "within noise", "bottleneck": "H.
 
 
 class AnswerTests(unittest.TestCase):
-    def test_both_clis_run_read_only(self) -> None:
+    def test_both_clis_get_every_tool_but_not_the_users_extensions(self) -> None:
         claude = ha.command("opus-5.5", "hi", "medium")
-        self.assertFalse([t for t in claude[claude.index("--allowedTools") + 1:] if t.startswith(("Write", "Edit")) or t == "Bash"])
+        self.assertIn("Bash", claude[claude.index("--allowedTools") + 1:])
+        self.assertIn("--strict-mcp-config", claude)
         pi = ha.command("sol-6.2", "hi", "high")
-        self.assertEqual((pi[pi.index("--tools") + 1], pi.count("--skill")), ("read,grep,find,ls", 2))
+        self.assertEqual((pi[pi.index("--tools") + 1], pi.count("--skill")), ("read,bash,edit,write,grep,find,ls", 2))
+        self.assertTrue({"--no-extensions", "--no-skills", "--no-mcp"} <= set(pi))
+
+    def test_the_sandbox_writes_only_its_folders_and_hides_slurm_and_instructions(self) -> None:
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        work, scratch, munge, token, state = temp / "work", temp / "scratch", temp / "munge", temp / "token", temp / "agent"
+        for folder in (work, scratch, munge, state / "extensions"):
+            folder.mkdir(parents=True)
+        token.write_text("secret")
+        with mock.patch.object(ha, "HIDDEN", (munge, token)), mock.patch.dict(ha.CLI_STATE, {"pi": ((state,), ("extensions",))}):
+            prefix = ha.sandbox("pi", [work], scratch)
+            with mock.patch("shutil.which", lambda name: None), self.assertRaisesRegex(RuntimeError, "bwrap"):
+                ha.sandbox("pi", [work], scratch)
+        pairs = list(pairwise(prefix))
+        self.assertEqual(prefix[:4], ["bwrap", "--ro-bind", "/", "/"])
+        for pair in (("--bind", str(work)), ("--bind", str(state)), ("--ro-bind", str(state / "extensions")),
+                     ("--tmpfs", str(munge)), ("/dev/null", str(token))):
+            self.assertIn(pair, pairs)
+        self.assertTrue(any(b.endswith("instructions.md") for a, b in pairs if a == "/dev/null"))
+        self.assertIn("--unshare-pid", prefix)
 
     def test_answers_come_from_claude_structured_output_or_pi_text(self) -> None:
         envelope = json.dumps({"structured_output": ANSWER, "session_id": "s", "is_error": False})

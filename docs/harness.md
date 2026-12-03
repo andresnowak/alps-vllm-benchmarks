@@ -113,8 +113,8 @@ HARNESS_DIR=harness/chonk-rl-agentic ./scripts/harness.py loop   # start a loop
 
 The agent (Pi or Claude Code) sees the other loops' ledgers in its prompt and may read them and
 their runs' notes when another loop measured what it needs. It follows only its own loop's
-instructions: Claude Code is denied the other `instructions.md` files; for Pi, which has no
-per-file rules, the prompt says so.
+instructions: they come in its prompt, and the sandbox hides every loop's `instructions.md`
+(see [The sandbox](#the-sandbox)).
 
 ### When the loop stops
 
@@ -160,7 +160,10 @@ The thinking effort is the setting `effort` (default medium).
 
 - It loads the `benchmarking` and `diagnosis` skills.
 - **Theory first:** it works out the floors from the architecture (bytes, FLOPs, network) before it reads the profile. There is no floors script, on purpose.
-- It reads files only. It answers with JSON: notes, verdict, bottleneck, proposals, stop.
+- It has every tool (shell, Python through `uv`, file edits) inside a sandbox, and analyses the raw
+  data: client results, server logs, full profile traces. The summaries are where it starts, not the
+  limit. See [The sandbox](#the-sandbox).
+- It answers with JSON: notes, verdict, bottleneck, proposals, stop.
 - The driver writes the notes to the run's `NOTES.md` and adds the proposals, with the run as their parent.
 - Stdin is closed for both CLIs. Pi waits for piped input otherwise.
 
@@ -170,11 +173,33 @@ What the agent gets:
 |---|---|
 | Your instructions | `harness/instructions.md` and the line's `--instructions` |
 | The run | manifest, `summary.tsv`, raw results, logs, model checkpoint |
-| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage) |
+| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage); the raw traces (one Chrome trace per rank and window) to analyse further |
 | Server state | queue, prefill and decode times; running and waiting requests; KV use; tokens per step; preemptions; prefix cache hit rate (`server_prefix_cache_hit_rate`, also per point in the manifest); per DP engine, and `server_dp_imbalance` |
 | Frontier position | `frontier.py` |
 | History | every experiment with its verdict; the lineage of parent runs with their notes |
 | What it may propose | model profiles, scenario layers, suites, budget rules |
+
+### The sandbox
+
+The agent runs inside bubblewrap (`bwrap`, `scripts/harness_agent.py` `sandbox`). The sandbox, not a
+tool list, decides what it can change. If `bwrap` is missing, the analysis fails: it never runs
+without the sandbox.
+
+| | In the sandbox |
+|---|---|
+| Read | the whole file system: results, logs, raw traces, the repository, other loops' ledgers |
+| Run | bash, `uv run --with <packages> python` (pandas, duckdb, matplotlib, ...), its own scripts |
+| Write | its work folder `notes/<run>/analysis/<experiment>/` (kept: its scripts and small outputs, named in the notes), and a scratch folder (`$TMPDIR`, under `$SCRATCH/tmp/harness-agent/`, deleted after the call) |
+| Also writable | what its CLI and `uv` must update: `~/.pi/agent` or `~/.claude` (logins, locks, sessions) and the uv cache. The parts that hold code (Pi extensions, Claude plugins) stay read-only, so nothing written there runs in a later session |
+| Read-only | the repository, `$HOME`, and scratch outside the folders above |
+| Hidden | the Slurm credential socket (no `sbatch`, `scancel`, `srun`, `squeue`), SSH keys, `gh`, `.netrc`, git credentials, the Hugging Face token, every loop's `instructions.md` |
+| Off | your Pi extensions and skills (`--no-extensions --no-skills --no-mcp`; the two skills come with `--skill`), MCP servers and claude.ai connectors |
+| Processes | its own PID namespace: it cannot see or stop the loop, jobs or your other processes |
+| Network | on, for its model API |
+
+The harness still decides what runs on the cluster. Proposals go through the ledger and its rules
+(node budget, approval, output check, kernel gate). Limits per call: `TIMEOUT` (60 min) and
+`MAX_TURNS` (150, Claude Code).
 
 ## Judging a run
 

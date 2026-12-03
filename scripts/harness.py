@@ -497,7 +497,8 @@ def analyze_run(experiment: str, agent: str | None = None, effort: str | None = 
         told = instructions(record)
         text = harness_agent.prompt(record, run, frontier.position(record["run_id"], target=record.get("target")),
                                     [summary_line(r) for r in state.values()], lineage(record, state), told)
-        result = harness_agent.analyze(agent, text, effort, harness_agent.readable_dirs(run))
+        result = harness_agent.analyze(agent, text, effort, harness_agent.readable_dirs(run),
+                                       harness_agent.work_dir(run, experiment))
     except Exception as error:  # noqa: BLE001 - recorded in the ledger, then reported
         with locked():
             append(experiment, "analysis-failed", agent=agent, error=repr(error)[-500:])
