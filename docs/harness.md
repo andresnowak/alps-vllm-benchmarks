@@ -173,7 +173,7 @@ What the agent gets:
 |---|---|
 | Your instructions | `harness/instructions.md` and the line's `--instructions` |
 | The run | manifest, `summary.tsv`, raw results, logs, model checkpoint |
-| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage); the raw traces (one Chrome trace per rank and window) to analyse further |
+| Where GPU time went | `summary.json` of the profile windows (`trace_summary.py`), with the ranks of each window compared (straggler, its compute over the mean, waiting shares, slowest pipeline stage); the raw traces (one Chrome trace per rank and window) to analyse further; with the nsys layers also `nsys-summary.json` and each report's SQLite |
 | Server state | queue, prefill and decode times; running and waiting requests; KV use; tokens per step; preemptions; prefix cache hit rate (`server_prefix_cache_hit_rate`, also per point in the manifest); per DP engine, and `server_dp_imbalance` |
 | Frontier position | `frontier.py` |
 | History | every experiment with its verdict; the lineage of parent runs with their notes |
@@ -225,6 +225,7 @@ The targets and what each optimizes follow the profiles of [Benchmarking Workloa
 | Output check: per-token log-probabilities, answers, per-question results | `results/<run>/quality.json.gz` | `quality` |
 | Notes | `$NOTES_ROOT/<run>/`, default `notes/` | `notes` |
 | Profile traces and `summary.json` | `$PROFILE_ROOT/run-<job>/`, on Ritom | `profiles.dir` |
+| Nsight Systems reports (nsys layers): `.nsys-rep`, its SQLite export (every kernel and the GPU counters), and `nsys-summary.json` (achieved DRAM bandwidth, SM and tensor-core activity per GPU and kernel class; `scripts/nsys_summary.py`). Use `nsys-gpu-metrics-fast` (50 kHz, 1 s window) to split by kernel class: at 1 kHz every sample holds several whole layers, and the summary says the split is unresolved | `$PROFILE_ROOT/run-<job>/<role>-node<N>/nsys/` and the run folder | `profiles.dir` |
 | Raw expert routes (routing profile) | `$ROUTING_RAW_ROOT/<run>/`, on Ritom | per point `raw` |
 
 Paths are stored as `{root_env, default_root, path}`, so you can move a folder and old records still find it.

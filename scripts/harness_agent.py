@@ -139,10 +139,11 @@ def profile_summary(manifest: dict[str, Any]) -> str:
     profiles = manifest.get("profiles")
     if not profiles:
         return "no profile windows in this run"
-    path = root_dir(profiles["dir"]) / "summary.json"
-    if not path.is_file():
-        return f"no summary.json in {path.parent}; run scripts/trace_summary.py on it"
-    return path.read_text()[:30000]
+    folder = root_dir(profiles["dir"])
+    found = [f"{name} ({tool}):\n{(folder / name).read_text()[:30000]}"
+             for name, tool in (("summary.json", "trace_summary.py"), ("nsys-summary.json", "nsys_summary.py"))
+             if (folder / name).is_file()]
+    return "\n\n".join(found) or f"no summary.json in {folder}; run scripts/trace_summary.py on it"
 
 
 def prompt(experiment: dict[str, Any], manifest: dict[str, Any], frontier: dict[str, Any],

@@ -452,6 +452,13 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
     srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}" --cpus-per-task=72 \
       "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/trace_summary.py" \
       "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/summary.json" || status "trace summary failed"
+    # Nsight Systems reports (nsys layer): export each to SQLite next to it, then the achieved
+    # bandwidth and SM / tensor-core activity per GPU and kernel class (scripts/nsys_summary.py).
+    if find "${PROFILE_RUN_DIR}" -name '*.nsys-rep' -print -quit | grep -q .; then
+      srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}" --cpus-per-task=72 \
+        "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/nsys_summary.py" \
+        "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/nsys-summary.json" || status "nsys summary failed"
+    fi
     # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now.
     find "${PROFILE_RUN_DIR}" -name '*.pt.trace.json' -exec gzip -q {} +
   fi

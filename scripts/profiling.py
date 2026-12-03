@@ -14,7 +14,8 @@ not change), and because a window opened before the client sends requests record
 The nsys layer replaces the torch profiler with Nsight Systems and GPU hardware metrics (HBM,
 SM, tensor-core and NVLink activity). nsys must wrap the server from the start (+7-9% TTFT
 while idle) and records one window per run (repeat mode crashes nsys 2026.3.1), so it is a
-separate profiling run: one window on the highest-load point, stopped after NSYS_SECONDS.
+separate profiling run: one window on the highest-load point, stopped after NSYS_SECONDS (the
+environment variable of that name overrides it, for short windows sampled fast).
 Measured in /ritom/scratch/cscs/anowak/tmp/nsys-check-20261201 (jobs 5506683-5506918).
 """
 
@@ -118,7 +119,7 @@ def window(urls: dict[str, str], profiler: str, record: dict[str, Any], delay: f
         time.sleep(delay)
         record["start"] = post(urls, "start_profile")
         if profiler == "nsys":
-            time.sleep(NSYS_SECONDS)
+            time.sleep(float(os.getenv("NSYS_SECONDS", NSYS_SECONDS)))
             record["stop"] = post(urls, "stop_profile")
 
     thread = threading.Thread(target=run, name="profile-window", daemon=True)

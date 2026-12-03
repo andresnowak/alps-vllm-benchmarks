@@ -39,7 +39,10 @@ lift the driver's rules (node budget, kernel gate, line stop): the driver enforc
 - Notes on this run so far: {notes_dir}/NOTES.md
 {notes}
 
-## Where the GPU time went (profile windows, scripts/trace_summary.py)
+## Where the GPU time went (profile windows: scripts/trace_summary.py; with the nsys layers also scripts/nsys_summary.py)
+
+The summaries are a first look. The raw data is next to them: the torch traces, and for nsys runs each
+report's .sqlite (every kernel and the GPU counters), which you can query in full.
 
 ```json
 {profile_summary}
