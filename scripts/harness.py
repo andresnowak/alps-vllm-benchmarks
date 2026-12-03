@@ -615,6 +615,27 @@ def close(args: argparse.Namespace) -> None:
         append(args.id, "closed", close_reason=args.reason)
 
 
+# Withdraw open experiments: the loop never submits, collects or analyses them again. A job still in
+# Slurm is cancelled; a finished job keeps its run in results/.
+CANCELLABLE = ("proposed", "queued", "submitted", "awaiting-approval")
+
+
+def cancel(args: argparse.Namespace) -> None:
+    with locked():
+        state = experiments()
+        for experiment in args.ids:
+            record = state.get(experiment)
+            if record is None or record["state"] not in CANCELLABLE:
+                raise SystemExit(f"{experiment} is not open ({record['state'] if record else 'unknown'})")
+        for experiment in args.ids:
+            record = state[experiment]
+            job = record.get("job") if record["state"] == "submitted" else None
+            if job and job_state(job) not in TERMINAL_SLURM:
+                run(["scancel", job])
+            append(experiment, "cancelled", cancel_reason=args.reason)
+            print(f"{experiment}: cancelled{f' (job {job})' if job else ''}")
+
+
 def decide(args: argparse.Namespace) -> None:
     with locked():
         record_in(args.id, "awaiting-approval")
@@ -770,6 +791,10 @@ def main() -> int:
     c.add_argument("id")
     c.add_argument("--reason", required=True)
     c.set_defaults(func=close)
+    k = sub.add_parser("cancel", help="withdraw open experiments; a job still in Slurm is cancelled")
+    k.add_argument("ids", nargs="+")
+    k.add_argument("--reason", required=True)
+    k.set_defaults(func=cancel)
     for name in ("approve", "reject"):
         d = sub.add_parser(name)
         d.add_argument("id")

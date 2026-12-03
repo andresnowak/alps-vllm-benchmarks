@@ -107,6 +107,15 @@ class HarnessTests(Base):
         self.assertEqual(self.state(flaky)["state"], "failed")
 
 
+class CancelTests(Base):
+    def test_a_cancelled_experiment_is_never_submitted_or_analysed(self) -> None:
+        experiment = self.propose()
+        harness.cancel(argparse.Namespace(ids=[experiment], reason="not wanted"))
+        self.assertEqual(self.state(experiment)["state"], "cancelled")
+        with self.assertRaisesRegex(SystemExit, "not open"):
+            harness.cancel(argparse.Namespace(ids=[experiment], reason="again"))
+
+
 class UniformRoutingTests(Base):
     def test_only_random_token_suites_get_uniform_routing(self) -> None:
         suites = ROOT / "benchmarks"
