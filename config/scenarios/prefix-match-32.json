@@ -1,0 +1,7 @@
+{
+  "id": "prefix-match-32",
+  "description": "Set the hybrid prefix match unit to 32 tokens without changing physical pages or KV dtype. Tests the alignment loss seen in e0022 and in the patched BF16 control 5516865.",
+  "server": {
+    "prefix-match-unit": 32
+  }
+}

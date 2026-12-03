@@ -1,0 +1,9 @@
+{
+  "id": "server-long-prefill-token-threshold-1088",
+  "description": "Set long-prefill-token-threshold to 1088 (two 544-token hybrid cache pages in e0017) to test stronger per-request chunking without lowering the 4096-token aggregate budget. e0017 preserved scoring speed but did not materially improve the MATH tail.",
+  "server": {
+    "long-prefill-token-threshold": 1088
+  },
+  "role_server": {},
+  "environment": {}
+}

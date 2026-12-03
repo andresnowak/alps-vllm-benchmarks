@@ -1,0 +1,9 @@
+{
+  "id": "server-long-prefill-token-threshold-2048",
+  "description": "Set vLLM long-prefill-token-threshold to 2048 without changing the aggregate step budget. e0013 lowered the global budget and reduced generation P99 but delayed scoring and MATH; test a per-request limit instead.",
+  "server": {
+    "long-prefill-token-threshold": 2048
+  },
+  "role_server": {},
+  "environment": {}
+}

@@ -1,0 +1,9 @@
+{
+  "id": "pp-layer-partition-17-15-16-13",
+  "description": "Set VLLM_PP_LAYER_PARTITION=17,15,16,13 on Megachonk PP4. e0011 shifted the slow stage to PP0; move one net KDA MoE layer from PP0 to PP2 while keeping four GQA layers per stage and e0011's working PP3 slice.",
+  "server": {},
+  "role_server": {},
+  "environment": {
+    "VLLM_PP_LAYER_PARTITION": "17,15,16,13"
+  }
+}

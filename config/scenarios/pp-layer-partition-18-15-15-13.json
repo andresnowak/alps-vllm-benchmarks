@@ -1,0 +1,9 @@
+{
+  "id": "pp-layer-partition-18-15-15-13",
+  "description": "Set VLLM_PP_LAYER_PARTITION=18,15,15,13 for BF16 Megachonk's 61 layers on PP4 only. e0006 repeatedly found PP3 slowest. Move work toward PP0, distribute the 16 GQA layers evenly, and reduce the maximum estimated weight footprint without changing the topology.",
+  "server": {},
+  "role_server": {},
+  "environment": {
+    "VLLM_PP_LAYER_PARTITION": "18,15,15,13"
+  }
+}

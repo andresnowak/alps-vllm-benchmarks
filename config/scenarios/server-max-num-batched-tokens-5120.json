@@ -1,0 +1,7 @@
+{
+  "id": "server-max-num-batched-tokens-5120",
+  "description": "Sweep layer: max-num-batched-tokens 5120 for the server. Written by the harness for a sweep proposal.",
+  "server": {
+    "max-num-batched-tokens": 5120
+  }
+}
