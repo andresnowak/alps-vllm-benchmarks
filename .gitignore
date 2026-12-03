@@ -23,5 +23,6 @@ datasets
 tools/bin/
 *.swp
 
-# Optimization harness: the ledger is tracked, its lock file is not
+# Optimization harness: the ledgers are tracked, their lock files are not
 harness/.lock
+harness/*/.lock
