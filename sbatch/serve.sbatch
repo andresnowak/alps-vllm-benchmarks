@@ -156,6 +156,11 @@ PROFILE_ROOT="${PROFILE_ROOT:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/p
 TORCH_PROFILE="${TORCH_PROFILE:-1}"
 TORCH_PROFILE_STEPS="${TORCH_PROFILE_STEPS:-50}"
 export PROFILE_ROOT TORCH_PROFILE TORCH_PROFILE_STEPS
+# Step log (tools/vllm-step-log, scripts/steps.py): one JSON line per engine step for the whole
+# run, beside the traces; benchmark.py cuts it into each pass and profile replay. STEP_LOG=0 skips it.
+STEP_LOG="${STEP_LOG:-1}"
+STEP_LOG_DIR="${PROFILE_ROOT}/run-${SLURM_JOB_ID}/steps"
+export STEP_LOG STEP_LOG_DIR
 LOGDIR="${LOGROOT}/run-${SLURM_JOB_ID}"
 mkdir -p "${LOGDIR}" "${RESULTS_ROOT}"
 SLURM_BATCH_SCRIPT="${LOGDIR}/submitted-batch-script.sbatch"
@@ -447,8 +452,8 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
   status "benchmark suite complete"
   PROFILE_RUN_DIR="${PROFILE_ROOT}/run-${SLURM_JOB_ID}"
   if [[ -d "${PROFILE_RUN_DIR}" ]]; then
-    # Where each GPU's time went, per window (scripts/trace_summary.py): the analysis reads this
-    # small summary, not the traces. A failed summary does not fail the job.
+    # Where each GPU's time went, per window (scripts/trace_summary.py): summary.json, with every
+    # collective and labelled step in collectives.jsonl and steps.jsonl. A failed summary does not fail the job.
     srun --overlap --nodes=1 --ntasks=1 --nodelist="${HEAD_NODE}" --cpus-per-task=72 \
       "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/trace_summary.py" \
       "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/summary.json" || status "trace summary failed"
@@ -459,8 +464,9 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
         "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/nsys_summary.py" \
         "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/nsys-summary.json" || status "nsys summary failed"
     fi
-    # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now.
-    find "${PROFILE_RUN_DIR}" -name '*.pt.trace.json' -exec gzip -q {} +
+    # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now, and
+    # the whole-run step log too (benchmark.py has cut its passes and replays into the run's raw/).
+    find "${PROFILE_RUN_DIR}" \( -name '*.pt.trace.json' -o -name 'steps-*.jsonl' \) -exec gzip -q {} +
   fi
   echo "benchmark complete"
 elif [[ "${SMOKE_ONLY:-0}" == "1" ]]; then

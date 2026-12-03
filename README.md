@@ -652,8 +652,11 @@ scripts/make-rollouts.py --source math --tokenizer $T --median 5500 --sigma 0.9 
 
 ### Profiles: where the step time goes
 
-Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA activity only); armed
-but idle it records nothing and costs nothing. After the last measured pass, `benchmark.py`
+Every server starts with vLLM's torch profiler armed (`TORCH_PROFILE=1`, CUDA and CPU activity;
+`TORCH_PROFILE_CPU=0` drops the CPU side); armed but idle it records nothing and costs nothing. CPU
+activity is what makes vLLM label each step in the trace with the requests, tokens and KV lengths
+it scheduled in prefill and decode; it adds the profiler's own host cost to the window, so host-side
+gaps in a window are an upper bound (the step log below has the step times without a profiler). After the last measured pass, `benchmark.py`
 replays the suite's lowest- and highest-load points (`PROFILE_POINTS` names others, or `none`).
 Driver points replay with their own driver and fresh prompts: a rollout point its whole step, a
 multi-turn point fresh conversations, an eval point its warmup share; AgentX points are not
@@ -702,7 +705,27 @@ back-pressure from the next stage, and `latency_us` is the usual delay from send
 end. Across nodes, the clocks are aligned on a collective that spans nodes and ends together (a
 broadcast or a cross-node DP/EP collective), from another window if this one has none; the offsets
 and their source are in the summary. Every matched instance, with each rank's start and end, is in
-`collectives.jsonl` next to `summary.json`.
+`collectives.jsonl` next to `summary.json`. With step labels, the idle gaps use the labelled steps,
+each trace's `steps` gives its steps by kind (decode only, mixed, prefill only) with their mean GPU
+time and tokens, and every labelled step of every rank is a row of `steps.jsonl` (requests, tokens
+and KV lengths per phase, GPU time, busy and communication time inside the step).
+
+### Step log: every engine step of the run
+
+The profile windows hold 50 steps; the step log holds all of them, for the measured passes too, with
+no profiler on (`STEP_LOG=1`, the default). A vLLM stat-logger plugin (`tools/vllm-step-log`,
+loaded through its entry point when serve-worker.sh puts it on `PYTHONPATH`) writes one JSON line
+per engine step from the API server: the requests and tokens in prefill and in decode, the engine's
+time for the step, running and waiting requests, KV use, the padded batch size and CUDA graph mode,
+tokens produced, preemptions and prefix-cache hits. The server needs
+`--enable-logging-iteration-details` and `--cudagraph-metrics` for it; the plugin keeps their
+per-step lines out of the server log. The whole log goes to `$PROFILE_ROOT/run-<job>/steps/`
+(gzipped after the run); `benchmark.py` (`scripts/steps.py`) copies each pass's span to
+`raw/<point>/steps-repetition-<n>.jsonl.gz` and each profile replay's to
+`raw/<point>/profile-steps.jsonl.gz`, and records `steps_series` and a `step_summary` (steps by kind
+with their share of the time, the time between steps, padding share, graph modes) in the manifest.
+Eval passes also keep every request with its stream, start and end time (Unix) and tokens in
+`raw/<point>/repetition-<n>.requests.jsonl.gz`, so the tail of a pass can be traced to its requests.
 
 For HBM bandwidth, SM and tensor-core activity and NVLink traffic, run a profiling job with
 `+nsys+nsys-gpu-metrics`: Nsight Systems wraps the servers and records one 5 s window on the

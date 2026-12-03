@@ -1,0 +1,2 @@
+[vllm.stat_logger_plugins]
+step_log = vllm_step_log:StepLog

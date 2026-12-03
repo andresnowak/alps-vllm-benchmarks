@@ -62,8 +62,13 @@ lift the driver's rules (node budget, kernel gate, line stop): the driver enforc
 - Run record: {results_dir}/manifest.json (scenario, topology, server commands, per-point
   aggregates, validity flags, stage times, profile windows), {results_dir}/summary.tsv (one row
   per point, with the server's queue, prefill and decode times), raw client results and the
-  server gauges every second (`gauges-repetition-<n>.jsonl`: running, waiting, KV use per engine)
-  under {results_dir}/raw/<point>/
+  server gauges every second (`gauges-repetition-<n>.jsonl`: running, waiting, KV use per engine),
+  the step log (`steps-repetition-<n>.jsonl.gz`, and `profile-steps.jsonl.gz` for the profile
+  replay: one line per engine step with the requests and tokens in prefill and decode, engine time,
+  running, waiting, KV use, padded batch size and CUDA graph mode; summarized as `step_summary` in
+  the manifest) and, for eval passes, every request with its stream, start and end time
+  (`repetition-<n>.requests.jsonl.gz`) under {results_dir}/raw/<point>/. The step log and the
+  request times are on the same Unix clock as the gauges and the profile windows' start times
 - Logs: {logs_dir}/ (server logs, KV-cache capacity at startup)
 - Model checkpoint (config.json, safetensors headers): {model_dir}
 - Profile traces: {profiles}
@@ -72,8 +77,11 @@ lift the driver's rules (node budget, kernel gate, line stop): the driver enforc
 
 ## Where the GPU time went (profile windows: scripts/trace_summary.py; with the nsys layers also scripts/nsys_summary.py)
 
-The summaries are a first look. The raw data is next to them: the torch traces, and for nsys runs each
-report's .sqlite (every kernel and the GPU counters), which you can query in full.
+The summaries are a first look. The raw data is next to them: the torch traces (with vLLM's label on
+each step: `execute_<tokens>_context_<requests>(sq<tokens>sk<kv>...)_generation_...`), steps.jsonl
+(every labelled step per rank: tokens, KV lengths, GPU, busy and communication time),
+collectives.jsonl, and for nsys runs each report's .sqlite (every kernel and the GPU counters),
+which you can query in full.
 
 ```json
 {profile_summary}

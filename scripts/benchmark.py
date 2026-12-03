@@ -47,6 +47,7 @@ import routing_analysis
 import eval_replay
 import rollout
 import server_metrics
+import steps
 from failures import classify
 from validity import point_validity, run_validity
 
@@ -977,6 +978,17 @@ def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], mani
         publish_jit_cache_after_warmup(args.logdir.resolve()))
 
 
+# The step log of the span from `start` to now (scripts/steps.py): its lines go to `path`, and the
+# record gets the file and the summary. Nothing when the step log is off or has no line in the span.
+def record_steps(path: Path, start: float, record: dict[str, Any], output_dir: Path) -> None:
+    folder = steps.directory()
+    rows = steps.read(folder, start, time.time()) if folder and folder.is_dir() else []
+    if rows:
+        steps.write(path, rows)
+        record["steps_series"] = str(path.relative_to(output_dir))
+        record["step_summary"] = steps.summary(rows)
+
+
 # Replay the chosen points with their profile windows (profiling.Windows: peak, and drain for a
 # point whose load ends), after the measured passes. A failed replay or window is recorded and the
 # run carries on.
@@ -1003,6 +1015,7 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
         try:
             replay = profiling.replay_point(point)
             result_file = raw_dir / point["name"] / "profile-replay.json"
+            started = time.time()
             windows.start()
             if point.get("driver"):
                 # Its own driver, as the measured passes run it, with new prompts or conversations.
@@ -1017,6 +1030,7 @@ def profile_run(args: argparse.Namespace, points: list[dict[str, Any]], manifest
             entry["error"] = repr(error)
         finally:
             windows.finish(raw_dir / point["name"] / "profile-gauges.jsonl")
+            record_steps(raw_dir / point["name"] / "profile-steps.jsonl.gz", started, entry, output_dir)
         log_status(f"{label}: {'failed; ' + entry['error'] if 'error' in entry else 'complete'}")
         atomic_json(output_dir / "manifest.json", manifest)
     manifest["stages"]["profile_completed_at"] = utc_now()
@@ -1508,6 +1522,7 @@ def main() -> int:
                 label = f"measure pass {repetition}/{point['passes']} point {index}/{len(points)} {point['name']}"
                 metrics_before = server_metrics.scrape_all(metric_urls)
                 sampler = server_metrics.Sampler(metric_urls)
+                started = time.time()
                 result, total_input_tokens, command, extra, raw_file = run_point(
                     args, point, raw_dir / point["name"] / f"repetition-{repetition}.json", label,
                     f"{point['name']}-repetition-{repetition}", seed=1000 * repetition + index,
@@ -1542,6 +1557,8 @@ def main() -> int:
                         "gauges_series": str(gauges_file.relative_to(output_dir)),
                     }
                 )
+                record_steps(raw_dir / point["name"] / f"steps-repetition-{repetition}.jsonl.gz", started,
+                             point_records[point["name"]]["repetitions"][-1], output_dir)
                 atomic_json(output_dir / "manifest.json", manifest)
 
         stage = "aggregation"

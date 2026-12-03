@@ -17,12 +17,16 @@ warmup_share (default 0.005), concurrency (requests in flight per stream).
 The result maps onto the usual summary measures: request, output and total token throughput over
 the pass (first request to last answer); TTFT is the latency of the scoring requests (their whole
 answer is the first token) and TPOT the latency per output token of the generations.
+Every completed request is also saved, with its stream, kind, start and end (Unix time, s) and
+tokens, to <result>.requests.jsonl.gz (requests_file_for), so the analysis can see when each stream
+ran and which requests made the tail of the pass.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import hashlib
 import json
 import statistics
@@ -63,6 +67,11 @@ def command(point: dict[str, Any], *, python: str, path: Path, base_url: str, mo
     return [python, __file__, "--requests", str(path), "--base-url", base_url, "--model", model,
             "--share", str(point["warmup_share"] if warmup else point["share"]), *(["--warmup"] if warmup else []),
             "--concurrency", str(point["concurrency"]), "--timeout", str(timeout), "--result", str(result_file)]
+
+
+# The per-request records of a result file.
+def requests_file_for(result_file: Path) -> Path:
+    return result_file.with_name(f"{result_file.stem}.requests.jsonl.gz")
 
 
 def load_result(result_file: Path, point: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -117,7 +126,8 @@ def payloads(line: dict[str, Any], model: str) -> list[tuple[str, dict[str, Any]
             for j, n in enumerate(line["output_tokens"])]
 
 
-async def replay(args: argparse.Namespace) -> dict[str, Any]:
+# The summary of the pass, and its completed requests.
+async def replay(args: argparse.Namespace) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     import aiohttp  # in the serving image; imported here so the driver side needs no client packages
 
     # Split at newlines only: splitlines() also splits at U+2028 and friends inside the prompts.
@@ -163,7 +173,7 @@ async def replay(args: argparse.Namespace) -> dict[str, Any]:
     connector = aiohttp.TCPConnector(limit=args.concurrency * len(streams))
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         await asyncio.gather(*(run_stream(session, s, q) for s, q in streams.items()))
-    return {**summarize(records, errors, sum(len(q) for q in streams.values())), "retries": retries}
+    return {**summarize(records, errors, sum(len(q) for q in streams.values())), "retries": retries}, records
 
 
 def summarize(records: list[dict[str, Any]], errors: list[str], planned: int) -> dict[str, Any]:
@@ -200,8 +210,12 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=3600)
     parser.add_argument("--result", required=True)
     args = parser.parse_args()
-    result = asyncio.run(replay(args))
+    result, records = asyncio.run(replay(args))
     Path(args.result).write_text(json.dumps(result, indent=1) + "\n")
+    wall = time.time() - time.monotonic()  # records carry monotonic times; the file carries Unix times
+    with gzip.open(requests_file_for(Path(args.result)), "wt") as stream:
+        stream.writelines(json.dumps({**r, "start": round(r["start"] + wall, 3), "end": round(r["end"] + wall, 3)},
+                                     separators=(",", ":")) + "\n" for r in sorted(records, key=lambda r: r["start"]))
     print(json.dumps({k: v for k, v in result.items() if k != "streams"}), flush=True)
     return 0  # load_result judges the pass, so a failed request is classified (and retried) as one
 

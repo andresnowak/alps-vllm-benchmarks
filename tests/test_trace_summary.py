@@ -74,6 +74,37 @@ class TraceSummaryTests(unittest.TestCase):
         self.assertEqual(gaps["histogram"]["20-100us"]["count"], 6)
         self.assertIn("copy", trace["kernel_time_pct"])  # copies count as busy
 
+    def test_vllm_step_labels_give_the_steps_and_a_row_each(self) -> None:
+        def label(name: str, ts: float, dur: float, tid: int, external: int | None) -> dict:
+            return {"cat": "gpu_user_annotation", "ph": "X", "name": name, "ts": ts, "dur": dur, "pid": 0, "tid": tid,
+                    "args": {} if external is None else {"External id": external}}
+        decode = "execute_64_context_0(sq0sk0sqsq0sqsk0)_generation_64(sq64sk70000sqsq64sqsk70000)"
+        mixed = "execute_4064_context_2(sq4000sk4100sqsq8000000sqsk8100000)_generation_64(sq64sk70064sqsq64sqsk70064)"
+        events = [
+            label(decode, 0, 300, 7, 11), label(decode, 100, 250, 9, 11),       # one step on two streams
+            kernel("nvjet_sm90_tst", 0, 200, graph=5, correlation=1),
+            kernel("ncclDevKernel_AllReduce_Sum_bf16_RING_LL", 100, 100, tid=9, graph=5, correlation=1),
+            kernel("nvjet_sm90_tst", 250, 50, graph=5, correlation=1),
+            copy("Memcpy DtoH (Device -> Pinned)", 320, 10),                      # sampling, outside the label
+            label(mixed, 400, 1000, 7, None),                                    # an older trace: no External id
+            kernel("flash_fwd_kernel", 400, 400), kernel("fused_moe_kernel", 900, 500),
+            {"cat": "gpu_user_annotation", "ph": "X", "name": "ProfilerStep#3", "ts": 0, "dur": 2000, "pid": 0, "tid": 7},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            write(directory, events)
+            sink: list[dict] = []
+            summary = trace_summary.summarize(Path(directory), [], sink)
+        trace = summary["traces"][0]
+        self.assertEqual(trace["idle_gaps"]["steps_from"], trace_summary.LABELS_FROM)
+        self.assertEqual(trace["idle_gaps"]["steps"], 2)
+        self.assertEqual(trace["steps"]["decode"], {"steps": 1, "mean_ms": 0.35, "mean_busy_ms": 0.26, "mean_tokens": 64.0})
+        first, second = sink
+        self.assertEqual({k: first[k] for k in ("kind", "gen_reqs", "gen_kv", "ctx_reqs", "start_us", "ms", "busy_ms", "comm_ms")},
+                         {"kind": "decode", "gen_reqs": 64, "gen_kv": 70000, "ctx_reqs": 0, "start_us": 0, "ms": 0.35,
+                          "busy_ms": 0.26, "comm_ms": 0.1})  # the sampling copy at 320 us is inside
+        self.assertEqual((second["kind"], second["ctx_tokens"], second["ctx_qk"], second["busy_ms"]), ("mixed", 4000, 8100000, 0.9))
+        self.assertEqual(first["rank"], "dp0_pp1_tp0_dcp0_ep0_rank1")
+
     def test_ranks_are_compared_per_window_and_stages_apart(self) -> None:
         def trace(role: str, rank: str, stamp: int, compute: float, comm: float, moe: float) -> dict:
             return {"file": f"/p/{role}-node0/torch/{rank}.{stamp}.pt.trace.json", "rank": rank,

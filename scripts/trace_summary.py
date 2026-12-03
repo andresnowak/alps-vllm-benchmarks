@@ -7,9 +7,13 @@ kernel time by class (copies and memsets are the class `copy`), the top kernels,
 a histogram of their lengths, their kind (between steps, inside a step, before a collective, before
 a PP transfer, window start or end, server idle), and the longest ones with the operation before
 and after them and their step.
-Steps come from the trace itself: a step ends with its device-to-host copy of the sampled tokens,
-and its forward pass starts with the first kernel of its CUDA graph launch (or, eager, its first
-model kernel); a gap between the two is the GPU waiting for the CPU to prepare the next step.
+Steps come from vLLM's step labels when the trace has them (the profiler records CPU activity;
+scripts/serve-worker.sh): each engine step's model run is a GPU range named with the requests and
+tokens in prefill and decode (and their KV lengths); every labelled step is a row of steps.jsonl,
+with its GPU time, busy and communication time. Without labels they come from the trace itself: a
+step ends with its device-to-host copy of the sampled tokens, and its forward pass starts with the
+first kernel of its CUDA graph launch (or, eager, its first model kernel). A gap between a step's
+end and the next forward pass is the GPU waiting for the CPU to prepare the next step.
 Classes come from kernel names (CLASSES; first match
 wins). It then compares the ranks of each window (`windows`): every rank records the same number
 of engine steps, so their times compare directly. Fast ranks wait for a slow one inside the
@@ -34,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import collectives
+import steps as step_log
 
 # Kernel classes by name, in order; the first pattern that matches wins.
 CLASSES = (
@@ -56,6 +61,13 @@ HISTOGRAM = ((5.0, 20.0), (20.0, 100.0), (100.0, 1000.0), (1000.0, float("inf"))
 LONGEST = 10
 STEPS_FROM = ("device-to-host copies after GEMM/MoE work (approximate: on a last PP stage it can count more "
               "forward passes than engine steps)")
+LABELS_FROM = "vLLM step labels (the model run of each engine step)"
+# vLLM's step label: execute_context_<requests>(<tokens>)_generation_<requests>(<tokens>), or with
+# detailed_trace_annotation execute_<tokens>_context_<requests>(sq<tokens>sk<kv>sqsq<n>sqsk<n>)_generation_...
+# sk is the summed sequence length (KV tokens attended), sqsk the summed query x sequence length.
+_PHASE = r"{0}_(?P<{0}_reqs>\d+)\((?:sq)?(?P<{0}_tokens>\d+)(?:sk(?P<{0}_kv>\d+)sqsq(?P<{0}_qq>\d+)sqsk(?P<{0}_qk>\d+))?\)"
+STEP_LABEL = re.compile(r"^execute_(?:\d+_)?" + _PHASE.format("context") + "_" + _PHASE.format("generation") + "$")
+LABEL_KEYS = {"context": "ctx", "generation": "gen"}
 # No engine step is this slow (us): a longer gap is the server without work, not a cost of a step.
 IDLE_US = 50_000.0
 COPY = "copy"
@@ -72,13 +84,40 @@ def kernel_class(name: str) -> str:
     return next((label for label, pattern in PATTERNS if pattern.search(name)), "other")
 
 
-# The GPU operations of a trace (kernels, copies, memsets), in time order.
-def load(path: Path) -> list[dict[str, Any]]:
+# The GPU operations of a trace (kernels, copies, memsets), in time order, and its labelled steps.
+def load(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt") as stream:
         events = json.load(stream)["traceEvents"]
-    return sorted((e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and e.get("ph") == "X"
-                   and "dur" in e), key=lambda e: e["ts"])
+    ops = sorted((e for e in events if e.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset") and e.get("ph") == "X"
+                  and "dur" in e), key=lambda e: e["ts"])
+    return ops, labelled_steps(events)
+
+
+# vLLM's step ranges on the GPU timeline, in time order: {start, end, ctx_reqs, ctx_tokens, gen_reqs,
+# gen_tokens, and with detailed labels ctx_kv, ctx_qq, ctx_qk, gen_kv, ...}. The profiler writes one
+# range per GPU stream a step used; those of one step (same External id, else same label and
+# overlapping) become one, from the first start to the last end.
+def labelled_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found: dict[Any, dict[str, Any]] = {}
+    for event in sorted((e for e in events if e.get("cat") == "gpu_user_annotation" and e.get("ph") == "X" and "dur" in e),
+                        key=lambda e: e["ts"]):
+        match = STEP_LABEL.match(event["name"])
+        if not match:
+            continue
+        start, end = event["ts"], event["ts"] + event["dur"]
+        external = (event.get("args") or {}).get("External id")
+        key = ("id", external) if external is not None else ("label", event["name"])
+        step = found.get(key)
+        if step is not None and (external is not None or start <= step["end"]):
+            step["start"], step["end"] = min(step["start"], start), max(step["end"], end)
+            continue
+        if step is not None:  # the same label again later: a new step
+            found[(*key, start)] = found.pop(key)
+        found[key] = {"start": start, "end": end, **{f"{LABEL_KEYS[phase]}_{field}": int(value)
+                                                     for name, value in match.groupdict().items() if value is not None
+                                                     for phase, field in [name.split("_", 1)]}}
+    return sorted(found.values(), key=lambda step: step["start"])
 
 
 def op_class(event: dict[str, Any]) -> str:
@@ -162,8 +201,12 @@ def gap_kind(start: float, length: float, after: dict[str, Any], ends: list[floa
     return "inside_step"
 
 
-def gap_report(gaps: list[tuple[float, float, dict[str, Any], dict[str, Any]]], ops: list[dict[str, Any]]) -> dict[str, Any]:
-    ends, forwards = step_marks(ops)
+def gap_report(gaps: list[tuple[float, float, dict[str, Any], dict[str, Any]]], ops: list[dict[str, Any]],
+               labelled: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if labelled:
+        ends, forwards = [step["end"] for step in labelled], [step["start"] for step in labelled]
+    else:
+        ends, forwards = step_marks(ops)
     counted = [g for g in gaps if g[1] >= GAP_US]
     histogram = {f"{low:g}-{high:g}us" if high != float("inf") else f">{low:g}us":
                  {"count": len(x := [g for g in gaps if low <= g[1] < high]), "ms": round(sum(g[1] for g in x) / 1000, 3)}
@@ -180,11 +223,34 @@ def gap_report(gaps: list[tuple[float, float, dict[str, Any], dict[str, Any]]], 
                             "after": before["name"][:80], "before": after["name"][:80]})
     return {"threshold_us": GAP_US, "count": len(counted), "total_ms": round(sum(g[1] for g in counted) / 1000, 3),
             "max_ms": round(max((g[1] for g in counted), default=0) / 1000, 3), "histogram": histogram,
-            "by_kind": kinds, "steps": len(ends), "steps_from": STEPS_FROM, "longest": longest}
+            "by_kind": kinds, "steps": len(ends), "steps_from": LABELS_FROM if labelled else STEPS_FROM, "longest": longest}
+
+
+# One row per labelled step: its label fields, GPU range (start_us, ms) and, inside it, the time some
+# operation ran (busy_ms) and some communication kernel ran (comm_ms).
+def step_rows(labelled: list[dict[str, Any]], ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    busy = merged(ops)
+    comm = merged([op for op in ops if op["cat"] == "kernel" and op_class(op) == "communication"])
+    return [{**{k: v for k, v in step.items() if k not in ("start", "end")}, "kind": step_log.kind(step),
+             "start_us": step["start"], "ms": round((step["end"] - step["start"]) / 1000, 3),
+             "busy_ms": round(collectives.covered(busy, step["start"], step["end"]) / 1000, 3),
+             "comm_ms": round(collectives.covered(comm, step["start"], step["end"]) / 1000, 3)} for step in labelled]
+
+
+# The labelled steps of a trace by kind (decode, mixed, prefill): count, mean GPU time and tokens.
+def step_kinds(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for name in step_log.KINDS:
+        mine = [row for row in rows if row["kind"] == name]
+        if mine:
+            result[name] = {"steps": len(mine), "mean_ms": round(sum(r["ms"] for r in mine) / len(mine), 3),
+                            "mean_busy_ms": round(sum(r["busy_ms"] for r in mine) / len(mine), 3),
+                            "mean_tokens": round(sum(r["ctx_tokens"] + r["gen_tokens"] for r in mine) / len(mine), 1)}
+    return result
 
 
 def summarize_file(path: Path) -> dict[str, Any] | None:
-    ops = load(path)
+    ops, labelled = load(path)
     kernels = [op for op in ops if op["cat"] == "kernel"]
     if not kernels:
         return None
@@ -199,7 +265,8 @@ def summarize_file(path: Path) -> dict[str, Any] | None:
     return {
         "file": str(path), "rank": rank[1] if rank else path.stem, "kernels": len(kernels),
         "span_ms": round(span / 1000, 2), "busy_ms": round(busy / 1000, 2), "busy_pct": round(100 * busy / span, 1),
-        "idle_gaps": gap_report(gaps, ops),
+        "idle_gaps": gap_report(gaps, ops, labelled),
+        "steps": step_kinds(rows) if (rows := step_rows(labelled, ops)) else None,
         "kernel_time_pct": {label: round(100 * t / total, 1) for label, t in by_class.most_common()},
         "compute_ms": round((total - by_class["communication"]) / 1000, 2),
         "communication_ms": round(by_class["communication"] / 1000, 2), "moe_ms": round(by_class["moe"] / 1000, 2),
@@ -209,6 +276,7 @@ def summarize_file(path: Path) -> dict[str, Any] | None:
         "_comm": [(collectives.operation(op["name"]), op["ts"], op["ts"] + op["dur"])
                   for op in kernels if op_class(op) == "communication"],
         "_compute": merged([op for op in ops if op_class(op) != "communication"]),
+        "_steps": rows,  # for steps.jsonl
     }
 
 
@@ -264,14 +332,19 @@ def compare_ranks(traces: list[dict[str, Any]], raw: list[dict[str, Any]] | None
     return [row for row, _ in rows]
 
 
-# The summary, and one row per matched collective or PP transfer (`instances`, for collectives.jsonl).
-def summarize(directory: Path, instances: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+# The summary, one row per matched collective or PP transfer (`instances`, for collectives.jsonl), and
+# one row per labelled step of every trace (`step_sink`, for steps.jsonl).
+def summarize(directory: Path, instances: list[dict[str, Any]] | None = None,
+              step_sink: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     files = sorted(p for p in directory.rglob("*") if p.name.endswith((".pt.trace.json", ".pt.trace.json.gz")))
     traces = [s for s in map(summarize_file, files) if s]
     windows = compare_ranks(traces, instances)
     for trace in traces:
         trace.pop("_comm", None)
         trace.pop("_compute", None)
+        for row in trace.pop("_steps", []):
+            if step_sink is not None:
+                step_sink.append({"file": trace["file"], "rank": trace["rank"], **row})
     return {
         # The rank comparison first: the analysis agent reads only the start of a long summary.
         "windows": windows, "classes": dict(CLASSES) | {COPY: "gpu_memcpy and gpu_memset events"},
@@ -299,7 +372,10 @@ def summarize(directory: Path, instances: list[dict[str, Any]] | None = None) ->
                 "stops at the next step's first operation, so the wait for it shows; not a cost); server_idle = at least 50 ms, the server had no work; "
                 "before_collective / before_pp_transfer = the next operation is a "
                 "collective / a send or receive; inside_step = the rest (launch overhead, CPU syncs); step = steps "
-                "ended before the gap in that window.",
+                "ended before the gap in that window. steps: the trace's labelled steps by kind (decode only, "
+                "mixed, prefill only) with their mean GPU time (ms: from the step's first to its last operation of "
+                "its model run; sampling is outside), busy time and tokens; every step is a row of steps.jsonl "
+                "next to this file (requests, tokens and KV lengths per phase, busy_ms, comm_ms).",
     }
 
 
@@ -309,12 +385,17 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     instances: list[dict[str, Any]] = []
-    summary = json.dumps(summarize(args.directory, instances), indent=1)
+    step_sink: list[dict[str, Any]] = []
+    summary = json.dumps(summarize(args.directory, instances, step_sink), indent=1)
     if args.output:
         args.output.write_text(summary + "\n")
         # Every matched collective and PP transfer, per rank (start, end in us), for full analysis.
         (args.output.parent / "collectives.jsonl").write_text(
             "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in instances))
+        # Every labelled step of every trace, when the traces have vLLM's step labels.
+        if step_sink:
+            (args.output.parent / "steps.jsonl").write_text(
+                "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in step_sink))
     else:
         print(summary)
     return 0
