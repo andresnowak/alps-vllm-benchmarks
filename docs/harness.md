@@ -200,8 +200,8 @@ without the sandbox.
 
 The agent's own Slurm jobs have two guardrails (`scripts/agent-slurm/agent_slurm.py`):
 
-- **Size and time:** at most `agent_job_nodes` nodes (default 2) and `agent_job_hours` hours
-  (default 2) per job, and `agent_nodes` nodes (default 4) over all its jobs. These nodes are extra to
+- **Size and time:** at most `agent_job_nodes` nodes (default 8) and `agent_job_hours` hours
+  (default 2) per job, and `agent_nodes` nodes (default 8) over all its jobs. These nodes are extra to
   the loop's (`max_loop_nodes`); your total (`max_user_nodes`) still holds. A job without `--time` gets
   the hour limit, without `--nodes` one node, without account or partition those of
   `sbatch/serve.sbatch`. After `sbatch`, the job Slurm made is checked again and cancelled if it

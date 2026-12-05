@@ -30,9 +30,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ENV = os.environ
 TAG = ENV.get("AGENT_SLURM_TAG", "agent")
-JOB_NODES = int(ENV.get("AGENT_SLURM_JOB_NODES", "2"))
+JOB_NODES = int(ENV.get("AGENT_SLURM_JOB_NODES", "8"))
 JOB_HOURS = float(ENV.get("AGENT_SLURM_JOB_HOURS", "2"))
-AGENT_NODES = int(ENV.get("AGENT_SLURM_NODES", "4"))
+AGENT_NODES = int(ENV.get("AGENT_SLURM_NODES", "8"))
 USER_NODES = int(ENV.get("AGENT_SLURM_USER_NODES", "64"))
 WORK = ENV.get("AGENT_SLURM_WORK", os.getcwd())
 ALLOCATING = ("sbatch", "salloc", "srun")
