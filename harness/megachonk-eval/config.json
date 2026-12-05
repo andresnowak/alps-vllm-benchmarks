@@ -11,5 +11,6 @@
     "megachonk": "20261202T222847Z-5516319-cuda-megachonk-baseline-tp4-pp4-min-nodes-1-seqs-256-prefix-caching"
   },
   "quality_max_logprob_diff": 0.05,
-  "quality_min_top1_agreement": 0.975
+  "quality_min_top1_agreement": 0.975,
+  "max_analyses": 8
 }
