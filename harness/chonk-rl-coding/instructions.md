@@ -46,3 +46,12 @@ other kernels or backends) counts only when it passes: say in its proposal what 
 To check an older setup without a check, propose its scenario on `benchmarks/quality.tsv`.
 
 Use at most 8 nodes per job, and at most 16 nodes for all of this loop's jobs together.
+
+**Next analysis: start with the Triton MoE configs.** e0042 is the rl-coding frontier leader, run
+5516865 (one node, TP1 x DP4 EP4, Triton MoE, no tuned MoE configs). In its analysis, tune the
+Triton fused_moe configs for the shapes this run sends (`scripts/tune_fused_moe.py run`, see
+"Tuning the Triton MoE kernel"): the E and N in its serve logs' "Using default MoE config"
+warnings, and batch sizes that cover its MoE calls per rank. Compare your tables with the
+existing `moe-tuned-gh200` layer (config/fused-moe/gh200, tuned on 2026-12-02 for E=64 and E=256,
+N=1920) at the same batch sizes, and propose the faster ones as a `kind: layer` with `files` on
+this run. After that analysis, follow the goal above.
