@@ -1,0 +1,15 @@
+{
+  "id": "tp1-pp4-dp",
+  "description": "One TP1 x PP4 replica per node, data parallel over the nodes (DP = nodes) behind vLLM's own DP load balancer: tp1-pp4 without its one-node limit. The replicas are one vLLM engine group, not independent servers: with expert parallelism on (baseline), each pipeline stage's experts are split over the replicas and every MoE layer exchanges tokens between the nodes, so the replicas step together. No NCCL buffer registration in CUDA graphs (NCCL_GRAPH_REGISTER=0): with it, capturing the cross-node expert all_gatherv over the OFI network plugin failed with 'unhandled cuda error' (jobs 5535219, 5535481; NCCL_RUNTIME_CONNECT=0 did not help). Compose with min-nodes-1 and --nodes N.",
+  "topology": {
+    "tensor_parallel_size": 1,
+    "pipeline_parallel_size": 4
+  },
+  "features": {
+    "pipeline_parallel": 4
+  },
+  "environment": {
+    "NCCL_GRAPH_REGISTER": "0",
+    "NCCL_DEBUG": "WARN"
+  }
+}
