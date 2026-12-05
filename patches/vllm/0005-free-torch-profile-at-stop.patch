@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andres Nowak <noreply@example.invalid>
+Date: Thu, 3 Dec 2026 16:00:00 +0100
+Subject: [PATCH] Free the torch profile when the profiler stops
+
+TorchProfilerWrapper keeps the torch.profiler.profile of a window until the next
+start_profile replaces it. The profile is in a reference cycle (its action map
+holds its own bound methods), so only the cyclic GC frees it, at a random point
+during the next window. Kineto then destroys the old window's events while it
+records the new ones. With CPU activity this segfaulted on 3 of 4 nodes at the
+second profile window (~MemoryTraceLogger, Megachonk TP4 x PP4, job 5521353).
+
+Free the profile at the end of _stop, after its trace is written, while nothing
+records.
+---
+ vllm/profiler/wrapper.py | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/vllm/profiler/wrapper.py b/vllm/profiler/wrapper.py
+--- a/vllm/profiler/wrapper.py
++++ b/vllm/profiler/wrapper.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import gc
+ import importlib
+ import inspect
+ import json
+@@ -360,6 +361,13 @@
+             if rank == 0:
+                 print(table)
+ 
++        # alps-vllm-benchmarks: free the profile now, while nothing records. Its action map holds
++        # its own bound methods, so only the cyclic GC frees it, at a random point of the next
++        # window: Kineto then destroys this window's events while it records the new ones and
++        # segfaults in ~MemoryTraceLogger (job 5521353, CPU activity, second window).
++        del self.profiler
++        gc.collect()
++
+     @override
+     def _profiler_step(self) -> bool:
+         """Call profiler.step() when using schedule-based profiling.
+-- 
+2.43.0

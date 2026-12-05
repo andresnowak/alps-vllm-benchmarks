@@ -18,6 +18,10 @@
 # SCENARIO selects config/scenarios/<name>.json; components compose with '+'.
 set -euo pipefail
 
+# No core dumps: a crashed GPU process writes several GB each into the working directory, the
+# repository root under $HOME (job 5521353: 5 x 8 GB). Slurm passes this limit on to every srun task.
+ulimit -c 0
+
 # Emit one UTC timestamped orchestration line in the Slurm output.
 status() {
   printf '[status %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
