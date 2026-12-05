@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import loop_config
+import tune_fused_moe
 
 import harness
 
@@ -396,6 +397,69 @@ class LayerTests(ScenarioBase):
         self.assertIn("does not use layer", self.state(unused)["reason"])
         self.assertIn("role_server", self.state(no_role)["reason"])
         self.assertFalse((self.dir / "test-layer.json").exists())
+
+
+TUNED_NAME = "E=64,N=1920,device_name=NVIDIA_GH200_120GB,dtype=fp8_w8a8,block_shape=[128,128].json"
+
+
+class TunedConfigLayerTests(ScenarioBase):
+    SCENARIO = "disaggregated-pd-pp4-decode-pp4+moe-tuned-test"
+    layer = LayerTests.layer
+
+    def setUp(self) -> None:
+        super().setUp()
+        notes = self.temp / "notes"
+        self.enterContext(mock.patch.dict("os.environ", {"NOTES_ROOT": str(notes)}))
+        self.work = notes / "run-a" / "analysis" / "e0001" / "moe-tune" / "configs"
+        self.work.mkdir(parents=True)
+
+    def table(self, name: str = TUNED_NAME, folder: Path | None = None, rows: dict | None = None) -> str:
+        path = (folder or self.work) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(tune_fused_moe.config_table(
+            rows or {1: dict(zip(tune_fused_moe.CONFIG_KEYS, (16, 64, 128, 1, 4, 3), strict=True))}, "3.7.1")))
+        return str(path)
+
+    def tuned(self, files: list[str], scenario: str = SCENARIO) -> str:
+        return self.layer({"id": "moe-tuned-test", "description": "Tuned decode MoE.", "files": files}, scenario)
+
+    def test_tuned_configs_are_copied_and_vllm_pointed_at_them(self) -> None:
+        source = self.table()
+        experiment = self.tuned([source])
+        harness.tick(submit=False)
+        self.assertEqual(self.state(experiment)["state"], "queued")
+        copied = self.dir.parent / "fused-moe" / "moe-tuned-test" / TUNED_NAME
+        self.assertEqual(copied.read_bytes(), Path(source).read_bytes())
+        stored = json.loads((self.dir / "moe-tuned-test.json").read_text())
+        self.assertEqual(stored["environment"], {"VLLM_TUNED_CONFIG_FOLDER": "config/fused-moe/moe-tuned-test"})
+        self.assertNotIn("files", stored)
+        self.assertIn(harness.file_sha256(Path(source))[:12], stored["description"])
+
+    def test_other_files_under_the_same_id_are_refused(self) -> None:
+        first = self.tuned([self.table()])
+        harness.tick(submit=False)
+        other = self.tuned([self.table(folder=self.work.parent / "v2",
+                                       rows={8: dict(zip(tune_fused_moe.CONFIG_KEYS, (32, 64, 128, 1, 4, 3), strict=True))})],
+                           scenario=f"{self.SCENARIO}+mooncake-max-wr-2048")
+        harness.tick(submit=False)
+        self.assertEqual([self.state(e)["state"] for e in (first, other)], ["queued", "invalid"])
+        self.assertIn("exists with other settings", self.state(other)["reason"])
+
+    def test_files_outside_work_folders_or_not_config_tables_are_refused_and_not_left_behind(self) -> None:
+        outside = self.tuned([self.table(folder=self.temp / "elsewhere")])
+        renamed = self.tuned([self.table(name="moe.json")])
+        bad = self.work / "bad" / TUNED_NAME
+        bad.parent.mkdir()
+        bad.write_text(json.dumps({"1": {"BLOCK_SIZE_M": 16}}))
+        not_table = self.tuned([str(bad)])
+        unresolved = self.tuned([self.table()], scenario="no-such-layout+moe-tuned-test")
+        harness.tick(submit=False)
+        self.assertIn("not a file in an analysis work folder", self.state(outside)["reason"])
+        self.assertIn("not a fused_moe config name", self.state(renamed)["reason"])
+        self.assertIn("not a fused_moe config table", self.state(not_table)["reason"])
+        self.assertEqual(self.state(unresolved)["state"], "invalid")
+        self.assertFalse((self.dir / "moe-tuned-test.json").exists())
+        self.assertFalse((self.dir.parent / "fused-moe" / "moe-tuned-test").exists())
 
 
 class SweepTests(ScenarioBase):

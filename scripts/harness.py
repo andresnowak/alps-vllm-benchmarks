@@ -210,27 +210,95 @@ def line_stopped(record: dict[str, Any], state: dict[str, dict[str, Any]]) -> st
     return f"line stopped: {runs} did not move the frontier; propose from another run"
 
 
+# Tuned Triton fused_moe configs a layer can carry (`files`): the file names vLLM looks up
+# (get_config_file_name), each a table of batch size -> kernel config (scripts/tune_fused_moe.py).
+TUNED_CONFIG_ENV = "VLLM_TUNED_CONFIG_FOLDER"
+TUNED_CONFIG_NAME = re.compile(r"E=\d+,N=\d+,device_name=[\w.-]+(,dtype=\w+)?(,block_shape=\[\d+,\d+\])?\.json")
+TUNED_CONFIG_KEYS = {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M", "num_warps", "num_stages"}
+
+
+def tuned_config_dir(layer_id: str) -> Path:
+    return scenario.SCENARIO_DIR.parent / "fused-moe" / layer_id
+
+
+# The tuned config files of a layer, by file name: only from an analysis work folder (under the
+# notes root), only vLLM fused_moe config tables.
+def tuned_config_files(layer: dict[str, Any]) -> dict[str, Path]:
+    files = layer.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+        raise ValueError(f"layer {layer['id']}: files is a list of tuned fused_moe config paths")
+    notes_root = root_dir({**NOTES, "path": ""}).resolve()
+    found: dict[str, Path] = {}
+    for item in files:
+        path = (Path(item) if Path(item).is_absolute() else ROOT / item).resolve()
+        if not path.is_relative_to(notes_root) or not path.is_file():
+            raise ValueError(f"layer {layer['id']}: {item} is not a file in an analysis work folder ({notes_root})")
+        if not TUNED_CONFIG_NAME.fullmatch(path.name) or path.name in found:
+            raise ValueError(f"layer {layer['id']}: {path.name} is not a fused_moe config name vLLM looks up "
+                             "(E=..,N=..,device_name=..[,dtype=..][,block_shape=[..,..]].json), or comes twice")
+        table = json.loads(path.read_text())
+        rows = {k: v for k, v in table.items() if k != "triton_version"} if isinstance(table, dict) else {}
+        if not rows or not all(k.isdigit() and isinstance(v, dict) and set(v) == TUNED_CONFIG_KEYS
+                               and all(isinstance(x, int) for x in v.values()) for k, v in rows.items()):
+            raise ValueError(f"layer {layer['id']}: {path.name} is not a fused_moe config table "
+                             f"(batch size -> {', '.join(sorted(TUNED_CONFIG_KEYS))})")
+        found[path.name] = path
+    return found
+
+
+# The layer as the driver writes it: `files` become a folder under config/fused-moe/ that the
+# environment points vLLM at, and the description records each file's sha256.
+def stored_layer(layer: dict[str, Any], files: dict[str, Path]) -> dict[str, Any]:
+    if not files:
+        return layer
+    folder = f"config/fused-moe/{layer['id']}"
+    environment = layer.get("environment") or {}
+    if environment.get(TUNED_CONFIG_ENV, folder) != folder:
+        raise ValueError(f"layer {layer['id']}: the driver sets {TUNED_CONFIG_ENV} to {folder} for its files")
+    listed = "; ".join(f"{name} (sha256 {file_sha256(path)[:12]})" for name, path in sorted(files.items()))
+    stored = {k: v for k, v in layer.items() if k != "files"}
+    stored["description"] = f"{str(layer['description']).rstrip()} Tuned fused_moe configs in {folder}/: {listed}."
+    stored["environment"] = {**environment, TUNED_CONFIG_ENV: folder}
+    return stored
+
+
 # Write the settings layer of a `kind: layer` proposal; returns its path and whether it is new.
 # The same layer again is reused; another one with the same id is refused.
 def write_layer(layer: Any, scenario_id: str) -> tuple[Path, bool]:
     if not isinstance(layer, dict) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(layer.get("id", ""))):
         raise ValueError("a layer proposal needs a layer with an id of lowercase letters, digits and dashes")
     # Settings that compose with any scenario; no layout.
-    extra = sorted(set(layer) - DISAGGREGATED_LAYER_KEYS)
+    extra = sorted(set(layer) - DISAGGREGATED_LAYER_KEYS - {"files"})
     if extra:
         raise ValueError(f"layer {layer['id']} sets {', '.join(extra)}; the loop writes settings layers only "
-                         f"({', '.join(sorted(DISAGGREGATED_LAYER_KEYS))})")
-    if not str(layer.get("description", "")).strip() or not (layer.keys() & {"server", "role_server", "environment"}):
-        raise ValueError(f"layer {layer['id']} needs a description and server, role_server or environment settings")
+                         f"({', '.join(sorted(DISAGGREGATED_LAYER_KEYS | {'files'}))})")
+    if not str(layer.get("description", "")).strip() or not (
+            layer.keys() & {"server", "role_server", "environment", "files"}):
+        raise ValueError(f"layer {layer['id']} needs a description and server, role_server, environment or files")
     if layer["id"] not in scenario_id.split("+"):
         raise ValueError(f"scenario {scenario_id} does not use layer {layer['id']}")
+    files = tuned_config_files(layer) if "files" in layer else {}
+    stored = stored_layer(layer, files)
     path = scenario.SCENARIO_DIR / f"{layer['id']}.json"
     if path.is_file():
-        if json.loads(path.read_text()) != layer:
+        if json.loads(path.read_text()) != stored:
             raise ValueError(f"layer {layer['id']} exists with other settings; choose another id")
         return path, False
-    path.write_text(json.dumps(layer, indent=2) + "\n")
+    if files:
+        folder = tuned_config_dir(layer["id"])
+        if folder.exists():
+            raise ValueError(f"{folder} exists without layer {layer['id']}; choose another id")
+        folder.mkdir(parents=True)
+        for name, source in files.items():
+            shutil.copyfile(source, folder / name)
+    path.write_text(json.dumps(stored, indent=2) + "\n")
     return path, True
+
+
+# Remove a layer written for a proposal that did not resolve, with its tuned config folder.
+def remove_layer(path: Path) -> None:
+    path.unlink()
+    shutil.rmtree(tuned_config_dir(path.stem), ignore_errors=True)
 
 
 SWEEP_SETTINGS = ("max-num-seqs", "max-num-batched-tokens")
@@ -331,7 +399,7 @@ def check(record: dict[str, Any], done: dict[str, str],
                                  f"max-num-seqs {settings['max-num-seqs']}; vLLM needs at least as many")
     except (OSError, ValueError, KeyError) as error:
         if written:
-            written.unlink()
+            remove_layer(written)
         return "invalid", {"reason": str(error)}
     # A kernel proposal reruns a scenario after the code changes, so it is never a duplicate; neither is
     # one you asked to run again (`propose --rerun`: new instruments, a noise check).

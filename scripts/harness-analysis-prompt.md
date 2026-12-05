@@ -41,6 +41,58 @@ kernel a library picks for a shape, check a patch's outputs, tune a config.
   https://docs.cscs.ch/software/communication/libfabric/, the CXI provider
   https://ofiwg.github.io/libfabric/main/man/fi_cxi.7.html.
 
+### Tuning the Triton MoE kernel (when you think it pays)
+
+vLLM ships no Triton fused_moe configs for most GH200 shapes. A server that runs the Triton MoE
+logs `Using default MoE config ... E=<experts>,N=<n>,...` for each shape it lacks.
+- Worth it when the profile puts `fused_moe_kernel` high and a role logs that warning. Configs
+  that exist already: `moe-tuned-gh200` (Chonk FP8, E=256 and E=64, N=1920). A tuned table helps
+  only the Triton backend (DeepGEMM and FlashInfer do not read it).
+- Run `scripts/tune_fused_moe.py run` (`--help` explains the arguments) in the run's container on
+  one node of your own (4 GPUs; about an hour for 20 batch sizes, within your job limits). The
+  shape is in the warning: E (experts on one rank), N (intermediate size on one rank); K is the
+  hidden size into the experts (Apertus2: `moe_latent_size`); with expert parallelism give
+  `--global-experts`. Choose `--batch-sizes` to cover the rows of one MoE call on one rank in
+  this run: up to the step budget in prefill, the gathered tokens in an all-gather EP decode.
+- It writes the config file(s) and `summary.json`: the time of the config vLLM picks per batch
+  size, default against tuned, and the output difference. Put that table in the notes.
+- Propose the files only if they are faster at the batch sizes this run uses: `kind: layer` with
+  `files` (see below). The serve log then shows `Using configuration from ... for MoE layer`.
+
+### Tuning DeepEP dispatch and combine (always, for a new model)
+
+GLM-5.3, Chonk and Megachonk already have tuned values (`UCCL_EP_DISPATCH_CONFIG` and
+`UCCL_EP_COMBINE_CONFIG` in their HT layers): reuse them. For any other model profile, tune
+before you judge a layout that uses the DeepEP high-throughput kernels (`deepep_high_throughput`),
+and propose the values as a `kind: layer` (environment). The defaults are tuned for DeepSeek
+shapes, not for this model.
+- The benchmark is UCCL's `ep/bench/test_internode.py` (with its `buffer.py` and `utils.py`), in
+  the repository at `third_party/uccl` (a git submodule). It must match the run's UCCL build: the
+  manifest's `runtime[].uccl_overlay` names the overlay commit; when it is null the run used the
+  image's own UCCL, whose commit config/models/<profile>.env names. Clone the submodule into your work folder and
+  check out that commit: `git clone {repo}/third_party/uccl {work_dir}/uccl` (fetch the commit
+  from https://github.com/uccl-project/uccl.git if the clone lacks it).
+- Run it in the run's container (with the run's UCCL overlay mounted, as the serve jobs do), one
+  task per GPU over the layout's EP nodes, with torchrun's variables set from Slurm (`RANK`,
+  `WORLD_SIZE`, `LOCAL_RANK`, `LOCAL_WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`), and the model's
+  shape: `--hidden` (the size the all-to-all sends; Apertus2: `moe_latent_size`), `--num-topk`,
+  `--num-experts`, and `--num-tokens` near the tokens per rank of one step. Tune at the node count
+  of the layout you judge (the best chunks depend on it), up to your job limit; only if the layout
+  is larger than the limit, tune at the limit and say so in the notes.
+- It prints `[tuning] Best dispatch (FP8|BF16): SMs a, NVL chunk b, RDMA chunk c` and `Best
+  combine: ...`. The variables take five integers: SMs, NVL chunk, NVL buffer, RDMA chunk, RDMA
+  buffer, with the buffers the benchmark used (`nvl_buffer_size`, `rdma_buffer_size` in
+  `test_main`). Use the dispatch line of the dtype the run sends. Each node's first rank prints its
+  own best: take rank 0's lines (rank 0's pick is the one the benchmark goes on with). A best at the
+  edge of the searched chunks (the loops in `test_main`) means the range is too small: widen it in
+  your copy. Dispatch and combine must have the same SM count (UCCL refuses otherwise).
+- SMs: the benchmark fixes them (`num_sms = 24` on CUDA in `test_loop`); set the count in your
+  copy. With DBO the communication shares the GPU with compute, and vLLM gives it its comm SM count
+  (vLLM caps DeepEP HT at 20; check `set_num_sms` in the run's vLLM): tune at that count. Without
+  DBO you may try other counts (for example 20, 24, 32), since the communication does not overlap
+  compute. Overlap with DBO is usually better, but not always: when the profile shows the
+  all-to-all exposed, compare a no-DBO layer with its own tuned SM count.
+
 Load the `benchmarking` and `diagnosis` skills first (.agents/skills/benchmarking/SKILL.md,
 .agents/skills/diagnosis/SKILL.md) and follow the diagnosis order. Theory first: before you
 read profiles, work out the floors from the architecture (model config.json and safetensors
@@ -128,6 +180,9 @@ point's value: that is where the frontier is weakest known.
   `scenario`. The driver writes it to config/scenarios/ and runs it like a benchmark, without
   approval. Settings only: a new layout (topology, deployments) or anything that needs code is
   not a layer. The description says what it sets, why, and which run showed the need.
+  Tuned Triton MoE configs are a layer too: `files` lists the tuned config JSON files in your
+  work folder (paths as `tune_fused_moe.py` wrote them, file names unchanged). The driver checks
+  them, copies them to config/fused-moe/<layer id>/ and sets `VLLM_TUNED_CONFIG_FOLDER`.
 - The engine limits are main knobs, as important as the layout: `max-num-batched-tokens` (the
   step budget: how a prompt is chunked, TTFT against prefill throughput and ITL) and
   `max-num-seqs` (how many requests run at once: KV use, output per GPU against ITL), per role

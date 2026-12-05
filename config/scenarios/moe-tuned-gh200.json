@@ -1,0 +1,7 @@
+{
+  "id": "moe-tuned-gh200",
+  "description": "Triton fused_moe configs tuned on GH200 for the Apertus2 Chonk FP8 experts (E=64 for an EP4 rank, E=256 unsharded; N=1920, K=1792, top-8, block-FP8 128x128), from config/fused-moe/gh200 (relative to the repository root, the jobs' working directory). vLLM ships none for N=1920 and logs 'Using default MoE config' (run 5510141). Tuned on 2026-12-02 (job 5512030, 1680 configs per batch size): 11-20% faster MoE at 96-768 tokens per call, 1-5% at 1024 and above, the same below 96. At decode c1024 the MoE stays about 2x its bytes floor with any config.",
+  "environment": {
+    "VLLM_TUNED_CONFIG_FOLDER": "config/fused-moe/gh200"
+  }
+}
