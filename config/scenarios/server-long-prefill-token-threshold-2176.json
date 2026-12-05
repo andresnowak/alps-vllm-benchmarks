@@ -1,0 +1,9 @@
+{
+  "id": "server-long-prefill-token-threshold-2176",
+  "description": "Set vLLM long-prefill-token-threshold to 2,176 tokens, four hybrid cache pages. e0005 and its 4,096-token parent showed long mixed steps often came from one large prefill at g16. Limit that request without lowering the aggregate step budget.",
+  "server": {
+    "long-prefill-token-threshold": 2176
+  },
+  "role_server": {},
+  "environment": {}
+}

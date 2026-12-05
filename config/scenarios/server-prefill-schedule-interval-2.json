@@ -1,0 +1,7 @@
+{
+  "id": "server-prefill-schedule-interval-2",
+  "description": "Set vLLM's DP prefill schedule interval to 2 so ranks can put prefills on the same engine steps. Runs e0002 and e0012 showed that even a small peer prefill can stall the whole EP4 group.",
+  "server": {
+    "prefill-schedule-interval": 2
+  }
+}

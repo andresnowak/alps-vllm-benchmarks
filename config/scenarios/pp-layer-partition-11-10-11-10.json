@@ -1,0 +1,9 @@
+{
+  "id": "pp-layer-partition-11-10-11-10",
+  "description": "Set VLLM_PP_LAYER_PARTITION=11,10,11,10 for 42-layer Chonk under PP4. Move one KDA/MoE layer from stage 1 to stage 0. In e0014 job 5530173, g16 peak mixed forward work was 20.8 ms on stage 1 versus 17.4 ms on stage 0 and 20.0 ms on stage 2. Keep the full-attention distribution and head placement fixed.",
+  "server": {},
+  "role_server": {},
+  "environment": {
+    "VLLM_PP_LAYER_PARTITION": "11,10,11,10"
+  }
+}
