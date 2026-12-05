@@ -42,3 +42,21 @@ other kernels or backends) counts only when it passes: say in its proposal what 
 To check an older setup without a check, propose its scenario on `benchmarks/quality.tsv`.
 
 Use at most 8 nodes per job, and at most 16 nodes for all of this loop's jobs together.
+
+**This round (2026-12-05): PD against two copies of the best one-node setup.** No new proposals
+(max_proposals 0); analyse the three runs and compare them.
+- e0035 is disaggregated PD on 2 nodes (8 GPUs): one TP1 x PP4 prefill node, one DP4/EP4 decode
+  node, Mooncake. Its first attempt (e0010) failed only on a proxy bug, now fixed.
+- e0036 (rl-agentic.tsv) and e0037 (rl-agentic-half.tsv) run the e0030 setup (e0025 plus CUDA
+  graphs up to 2048) on 1 node. Two independent copies on 2 nodes, each serving half the episodes,
+  equal one copy at half the load: compare PD at 128/256/512/512@200 episodes with this setup at
+  64/128/256/256@100, per GPU output and P99 TPOT, and say at which loads each layout wins. Do not
+  read DP2 x PP4 on 2 nodes as two copies (its MoE layers step in lockstep).
+- PD output check: the drift part cannot run through PD in this vLLM build. On echo requests the
+  kv_producer prefill server raises IndexError in _create_completion_logprobs, so its 32 drift
+  requests failed (502). GSM8K and HumanEval ran through the full PD path. Judge PD's numerics on
+  those, and say what the decode role's different MoE backend (DeepGEMM) may change.
+- e0040 (e0038 and e0039 died in graph capture; retried) runs the same e0030 setup as DP2 x PP4 on 2 nodes (layer tp1-pp4-dp): vLLM's DP balancer
+  over one PP4 replica per node, expert parallel on, so every MoE layer joins the two nodes. This is
+  the real two-node deployment; compare it with PD (same 8 GPUs) and with e0036 (one node), and
+  explain any gap (cache misses from the balancer, cross-node MoE traffic, lockstep).
