@@ -16,6 +16,7 @@ sees no process outside the sandbox. It reaches the network for its model API.
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -136,6 +137,33 @@ def names(directory: Path, pattern: str) -> str:
     return ", ".join(sorted(path.stem for path in directory.glob(pattern)))
 
 
+# A short digest of the run's TraceLens reports (tracelens_report.py, written by the job): the GPU
+# timeline of every window trace and the top ops of the first one; the CSVs hold everything.
+def tracelens_digest(folder: Path, max_traces: int = 32, top_ops: int = 15) -> str | None:
+    reports = sorted(p.parent for p in (folder / "tracelens").glob("*/*/csv/gpu_timeline.csv"))
+    if not reports:
+        return None
+    lines = [(f"TraceLens reports (scripts/tracelens_report.py) in {folder / 'tracelens'}: per window trace "
+              "<node>/<trace>/csv/ (gpu_timeline, ops_summary, ops_unique_args, one sheet per op category "
+              "with TFLOP/s and TB/s), per window collectives/window-<n>/csv/. GPU timeline, % of window:")]
+    for report in reports[:max_traces]:
+        with open(report / "gpu_timeline.csv") as f:
+            share = {row["type"]: float(row["percent"]) for row in csv.DictReader(f)}
+        lines.append(f"  {report.parent.name}/{report.name}: compute {share.get('computation_time', 0):.1f}, "
+                     f"exposed comm {share.get('exposed_comm_time', 0):.1f}, "
+                     f"exposed memcpy {share.get('exposed_memcpy_time', 0):.1f}, idle {share.get('idle_time', 0):.1f}")
+    if len(reports) > max_traces:
+        lines.append(f"  ... {len(reports) - max_traces} more")
+    first = reports[0] / "ops_summary.csv"
+    if first.is_file():
+        with open(first) as f:
+            rows = list(csv.DictReader(f))[:top_ops]
+        lines.append(f"Top ops by GPU time, {reports[0].parent.name}/{reports[0].name}:")
+        lines += [f"  {row['name']}: {float(row['total_direct_kernel_time_ms']):.1f} ms, {row['Count']} calls, "
+                  f"{float(row['Percentage (%)']):.1f}%" for row in rows]
+    return "\n".join(lines)
+
+
 # The trace summary of a run's profile windows (trace_summary.py, written by the job), or why not.
 def profile_summary(manifest: dict[str, Any]) -> str:
     profiles = manifest.get("profiles")
@@ -145,6 +173,8 @@ def profile_summary(manifest: dict[str, Any]) -> str:
     found = [f"{name} ({tool}):\n{(folder / name).read_text()[:30000]}"
              for name, tool in (("summary.json", "trace_summary.py"), ("nsys-summary.json", "nsys_summary.py"))
              if (folder / name).is_file()]
+    if digest := tracelens_digest(folder):
+        found.append(digest)
     return "\n\n".join(found) or f"no summary.json in {folder}; run scripts/trace_summary.py on it"
 
 

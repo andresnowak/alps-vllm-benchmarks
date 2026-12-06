@@ -135,6 +135,16 @@ each step: `execute_<tokens>_context_<requests>(sq<tokens>sk<kv>...)_generation_
 collectives.jsonl, and for nsys runs each report's .sqlite (every kernel and the GPU counters),
 which you can query in full.
 
+TraceLens (third_party/tracelens, scripts/tracelens_report.py) reports every window trace in
+`tracelens/`: the GPU timeline (compute, exposed communication, exposed memcpy, idle), the time of
+each op and input shape, and for GEMMs, attention and other modelled ops the TFLOP/s and TB/s
+against the GPU's roofline. Inside CUDA graphs, the kernels are mapped back to the op and shapes
+that launched them, for the first pipeline stage of each node that recorded graph captures. Use
+these tables to find which op and shape takes the step time and how far it is from its roofline.
+`collectives/window-<n>/` has each collective across all ranks: transfer time, wait for the slowest
+rank, and bandwidth. To compare an op table with the parent run's, use
+`TraceLens_compare_perf_reports_pytorch <parent report.xlsx> <this report.xlsx> --names parent this -o <out.xlsx>`.
+
 ```json
 {profile_summary}
 ```
