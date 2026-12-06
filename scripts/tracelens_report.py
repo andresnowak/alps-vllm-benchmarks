@@ -27,6 +27,7 @@ them from the warm-up), once per submodule commit and patch set, in the cache.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import hashlib
 import os
@@ -90,35 +91,50 @@ def traces_in(folder: Path) -> list[Path]:
 
 
 def patched_tracelens(cache: Path) -> Path:
-    """The submodule's tree with our patches applied, built once per commit and patch set."""
+    """A venv with the submodule's TraceLens and our patches, built once per commit and patch set.
+
+    Returns the venv's bin folder (the venv sits next to the patched source, not in it). The reports call its commands directly: a `uv run` per report
+    starts a thread pool each, and several at once hit the login node's per-user thread limit.
+    """
     commit = subprocess.run(["git", "-C", str(SUBMODULE), "rev-parse", "HEAD"], check=True,
                             capture_output=True, text=True).stdout.strip()
     patches = sorted(PATCHES.glob("*.patch"))
     digest = hashlib.sha256(b"".join(p.read_bytes() for p in patches)).hexdigest()[:12]
-    target = cache / f"tracelens-{commit[:12]}-{digest}"
-    if target.is_dir():
-        return target
-    staging = target.with_name(f"{target.name}.tmp-{os.getpid()}")
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True)
-    archive = subprocess.run(["git", "-C", str(SUBMODULE), "archive", commit], check=True,
-                             capture_output=True).stdout
-    subprocess.run(["tar", "-x", "-C", str(staging)], input=archive, check=True)
-    for patch in patches:
-        # Outside a repository git apply patches files like patch(1); the ceiling keeps it there.
-        subprocess.run(["git", "apply", "-p1", str(patch)], cwd=staging, check=True,
-                       env={**os.environ, "GIT_CEILING_DIRECTORIES": str(staging.parent)})
-    try:
-        staging.rename(target)
-    except OSError:  # another job built it first
-        shutil.rmtree(staging, ignore_errors=True)
-    return target
+    source = cache / f"tracelens-{commit[:12]}-{digest}"
+    venv = source.with_name(f"{source.name}-venv")
+    done = venv / "complete"
+    cache.mkdir(parents=True, exist_ok=True)
+    with open(cache / f"{source.name}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one build at a time, across jobs
+        if done.is_file():
+            return venv / "bin"
+        for folder in (source, venv):  # a build that stopped part way
+            shutil.rmtree(folder, ignore_errors=True)
+        source.mkdir()
+        archive = subprocess.run(["git", "-C", str(SUBMODULE), "archive", commit], check=True,
+                                 capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(source)], input=archive, check=True)
+        for patch in patches:
+            # Outside a repository git apply patches files like patch(1); the ceiling keeps it there.
+            subprocess.run(["git", "apply", "-p1", str(patch)], cwd=source, check=True,
+                           env={**os.environ, "GIT_CEILING_DIRECTORIES": str(cache)})
+        subprocess.run(["uv", "venv", "--quiet", "--python", "3.12", str(venv)], check=True)
+        subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(venv / "bin/python"), str(source)],
+                       check=True)
+        done.touch()
+        return venv / "bin"
+
+
+# One thread per numeric library per report: by default each starts one per core (72 on a GH200
+# node), and the reports run in parallel.
+ONE_THREAD = {name: "1" for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")}
 
 
 def run_logged(command: list[str], log: Path) -> int:
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
-        return subprocess.run(command, stdout=out, stderr=subprocess.STDOUT, check=False).returncode
+        return subprocess.run(command, stdout=out, stderr=subprocess.STDOUT, check=False,
+                              env={**os.environ, **ONE_THREAD}).returncode
 
 
 def main() -> int:
@@ -138,8 +154,7 @@ def main() -> int:
     nodes = sorted(p.parent for p in args.run_dir.glob("*/torch") if traces_in(p))
     if not nodes:
         sys.exit(f"no window traces under {args.run_dir}/*/torch")
-    tracelens = patched_tracelens(args.cache)
-    uv = ["uv", "run", "--no-project", "--python", "3.12", "--with", str(tracelens)]
+    bin_dir = patched_tracelens(args.cache)
     arch = ARCH_DIR / f"{args.gpu}.json"
     if args.gpu and not arch.is_file():
         sys.exit(f"no roofline for --gpu {args.gpu}: {arch} is missing")
@@ -159,7 +174,7 @@ def main() -> int:
         for window in traces_in(node / "torch"):
             out = output / node.name / f"{window.name.split('.')[0]}.{trace_time(window)}"
             resolved = bool(captures) and bool(CAPTURED_STAGE.search(window.name))
-            command = [*uv, "TraceLens_generate_perf_report_pytorch_inference", "--profile_json_path", str(window),
+            command = [str(bin_dir / "TraceLens_generate_perf_report_pytorch_inference"), "--profile_json_path", str(window),
                        *arch_args, "--output_xlsx_path", str(out / "report.xlsx"), "--output_csvs_dir", str(out / "csv")]
             if resolved:
                 command += ["--capture_folder", str(capture_dir)]
@@ -173,7 +188,7 @@ def main() -> int:
         for rank, trace in enumerate(group):  # TraceLens maps files to ranks by the name rank<n>
             (listing / f"rank{rank}.{trace.name.split('.', 1)[1]}").symlink_to(trace.resolve())
         jobs.append((out / "tracelens.log",
-                     [*uv, "TraceLens_generate_multi_rank_collective_report_pytorch", "--trace_glob",
+                     [str(bin_dir / "TraceLens_generate_multi_rank_collective_report_pytorch"), "--trace_glob",
                       str(listing / "*"), "--world_size", str(len(group)),
                       "--output_xlsx_path", str(out / "report.xlsx"), "--output_csvs_dir", str(out / "csv")], False))
 

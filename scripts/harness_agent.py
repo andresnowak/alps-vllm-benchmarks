@@ -140,21 +140,21 @@ def names(directory: Path, pattern: str) -> str:
 # A short digest of the run's TraceLens reports (tracelens_report.py, written by the job): the GPU
 # timeline of every window trace and the top ops of the first one; the CSVs hold everything.
 def tracelens_digest(folder: Path, max_traces: int = 32, top_ops: int = 15) -> str | None:
-    reports = sorted(p.parent for p in (folder / "tracelens").glob("*/*/csv/gpu_timeline.csv"))
+    reports = sorted(p.parent.parent for p in (folder / "tracelens").glob("*/*/csv/gpu_timeline.csv"))
     if not reports:
         return None
     lines = [(f"TraceLens reports (scripts/tracelens_report.py) in {folder / 'tracelens'}: per window trace "
               "<node>/<trace>/csv/ (gpu_timeline, ops_summary, ops_unique_args, one sheet per op category "
               "with TFLOP/s and TB/s), per window collectives/window-<n>/csv/. GPU timeline, % of window:")]
     for report in reports[:max_traces]:
-        with open(report / "gpu_timeline.csv") as f:
+        with open(report / "csv/gpu_timeline.csv") as f:
             share = {row["type"]: float(row["percent"]) for row in csv.DictReader(f)}
         lines.append(f"  {report.parent.name}/{report.name}: compute {share.get('computation_time', 0):.1f}, "
                      f"exposed comm {share.get('exposed_comm_time', 0):.1f}, "
                      f"exposed memcpy {share.get('exposed_memcpy_time', 0):.1f}, idle {share.get('idle_time', 0):.1f}")
     if len(reports) > max_traces:
         lines.append(f"  ... {len(reports) - max_traces} more")
-    first = reports[0] / "ops_summary.csv"
+    first = reports[0] / "csv/ops_summary.csv"
     if first.is_file():
         with open(first) as f:
             rows = list(csv.DictReader(f))[:top_ops]
