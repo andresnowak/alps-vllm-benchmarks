@@ -484,7 +484,8 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
       || status "TraceLens reports failed"
     # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now, and
     # the whole-run step log too (benchmark.py has cut its passes and replays into the run's raw/).
-    find "${PROFILE_RUN_DIR}" \( -name '*.pt.trace.json' -o -name 'steps-*.jsonl' \) -exec gzip -q {} +
+    # Files only: gzip refuses symlinks, and an error here would fail the job.
+    find "${PROFILE_RUN_DIR}" -type f \( -name '*.pt.trace.json' -o -name 'steps-*.jsonl' \) -exec gzip -q {} +
   fi
   echo "benchmark complete"
 elif [[ "${SMOKE_ONLY:-0}" == "1" ]]; then

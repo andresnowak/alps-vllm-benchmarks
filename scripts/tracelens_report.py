@@ -183,11 +183,13 @@ def main() -> int:
                 command += ["--capture_folder", str(capture_dir)]
             jobs.append((out / "tracelens.log", command, resolved))
     windows = group_windows([w for node in nodes for w in traces_in(node / "torch")])
+    listings: list[Path] = []  # symlinks for the collective reports, removed after them
     for n, group in enumerate(windows, 1):
         out = output / "collectives" / f"window-{n}"
         listing = out / "traces"
         shutil.rmtree(listing, ignore_errors=True)
         listing.mkdir(parents=True)
+        listings.append(listing)
         for rank, trace in enumerate(group):  # TraceLens maps files to ranks by the name rank<n>
             (listing / f"rank{rank}.{trace.name.split('.', 1)[1]}").symlink_to(trace.resolve())
         jobs.append((out / "tracelens.log",
@@ -207,6 +209,9 @@ def main() -> int:
             note = f", {merge_failures} graph merges failed" if merge_failures else ""
             print(f"{folder.relative_to(output)}: exit {code}{note}")
             errors += code != 0
+    # The job then gzips the traces, which would leave these symlinks pointing at nothing.
+    for listing in listings:
+        shutil.rmtree(listing, ignore_errors=True)
     print(f"{len(jobs) - errors} of {len(jobs)} reports in {output}")
     return 1 if errors else 0
 
