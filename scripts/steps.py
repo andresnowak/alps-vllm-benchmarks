@@ -17,11 +17,14 @@ import gzip
 import json
 import os
 import statistics
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 PREFIX = "steps-"
+# The plugin's written-up-to mark beside each server's log (tools/vllm-step-log).
+MARK_SUFFIX = ".written"
 # Step kinds by what the scheduler put in them: decode only, prefill only, or both (mixed).
 KINDS = ("decode", "mixed", "prefill")
 
@@ -37,6 +40,24 @@ def _time(line: str) -> float | None:
         return float(line[5:line.index(",")])
     except ValueError:
         return None
+
+
+def _mark(path: Path) -> float:
+    try:
+        return float(path.read_text())
+    except (OSError, ValueError):
+        return 0.0
+
+
+# Wait until every server that wrote its mark since `start` has its lines up to `end` in its file
+# (the plugin writes them from a queue, behind when the file system is slow). False on a timeout.
+def wait_written(folder: Path, start: float, end: float, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while any(start <= _mark(p) < end for p in folder.glob(f"{PREFIX}*{MARK_SUFFIX}")):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1.0)
+    return True
 
 
 # The lines of every server's log with start <= t <= end, in time order; `server` names the file

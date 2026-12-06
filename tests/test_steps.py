@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import gzip
 import importlib
+import io
 import json
 import logging
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -64,6 +67,16 @@ class StepLogTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STEP_LOG": "1", "STEP_LOG_DIR": "/x"}):
             self.assertEqual(steps.directory(), Path("/x"))
 
+    def test_a_span_waits_for_servers_that_are_behind_but_not_for_gone_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / f"steps-a-1{steps.MARK_SUFFIX}").write_text("50.0")  # stopped before the span: ignored
+            behind = folder / f"steps-a-2{steps.MARK_SUFFIX}"
+            behind.write_text("150.0")
+            self.assertFalse(steps.wait_written(folder, 100.0, 200.0, timeout=0.0))
+            behind.write_text("200.5")
+            self.assertTrue(steps.wait_written(folder, 100.0, 200.0, timeout=0.0))
+
 
 class PluginTests(unittest.TestCase):
     """tools/vllm-step-log against a stand-in for vLLM's logger base class."""
@@ -94,11 +107,13 @@ class PluginTests(unittest.TestCase):
         iteration = SimpleNamespace(num_generation_tokens=63, finished_requests=[1, 2], num_preempted_reqs=0)
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"STEP_LOG_DIR": directory}):
             logger = self.plugin.StepLog(None, [0])
-            self.addCleanup(logger.stream.close)
             logger.record(stats, iteration, engine_idx=0)
             logger.record(None, iteration)  # no scheduler stats: nothing
+            logger.close()  # the writer thread writes what is queued
             [path] = Path(directory).glob("steps-*.jsonl")
             [line] = path.read_text().splitlines()
+            [mark] = Path(directory).glob("steps-*.written")
+            self.assertGreater(float(mark.read_text()), json.loads(line)["t"] - 2 * self.plugin.MARK_SECONDS)
         row = json.loads(line)
         self.assertEqual({k: v for k, v in row.items() if k != "t"},
                          {"engine": 0, "running": 64, "waiting": 3, "kv": 0.5123, "step": 7, "ctx_reqs": 1,
@@ -113,6 +128,28 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(silence.filter(record("%sIteration(%d): %d context requests")))
         self.assertFalse(silence.filter(record("**CUDAGraph Config Settings:**")))
         self.assertTrue(silence.filter(record("%sAvg prompt throughput: %.1f tokens/s")))
+
+    def test_a_blocked_write_does_not_hold_back_the_server(self) -> None:
+        stats = SimpleNamespace(num_running_reqs=1, num_waiting_reqs=0, kv_cache_usage=0.1, iteration_details=None,
+                                cudagraph_stats=None, prefix_cache_stats=None)
+        release, written = threading.Event(), []
+
+        class Stalled(io.StringIO):  # a file system that does not answer until `release`
+            def write(self, text: str) -> int:
+                release.wait()
+                written.append(text)
+                return len(text)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"STEP_LOG_DIR": directory}), \
+                mock.patch.object(self.plugin, "open", lambda *a, **k: Stalled(), create=True):
+            logger = self.plugin.StepLog(None, [0])
+            began = time.monotonic()
+            for _ in range(100):
+                logger.record(stats, None)
+            self.assertLess(time.monotonic() - began, 1.0)
+            release.set()
+            logger.close()
+        self.assertEqual(sum(text.endswith("\n") for text in written), 100)  # the marks have no newline
 
 
 if __name__ == "__main__":

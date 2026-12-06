@@ -980,9 +980,17 @@ def collect_routing(args: argparse.Namespace, points: list[dict[str, Any]], mani
 
 # The step log of the span from `start` to now (scripts/steps.py): its lines go to `path`, and the
 # record gets the file and the summary. Nothing when the step log is off or has no line in the span.
+# Waits up to STEP_LOG_WAIT_S for the servers to write the span; after that, the record says so.
+STEP_LOG_WAIT_S = 300.0
+
+
 def record_steps(path: Path, start: float, record: dict[str, Any], output_dir: Path) -> None:
-    folder = steps.directory()
-    rows = steps.read(folder, start, time.time()) if folder and folder.is_dir() else []
+    folder, end = steps.directory(), time.time()
+    if not folder or not folder.is_dir():
+        return
+    if not steps.wait_written(folder, start, end, STEP_LOG_WAIT_S):
+        record["steps_incomplete"] = f"a server had not written its steps up to the end after {STEP_LOG_WAIT_S:.0f} s"
+    rows = steps.read(folder, start, end)
     if rows:
         steps.write(path, rows)
         record["steps_series"] = str(path.relative_to(output_dir))
