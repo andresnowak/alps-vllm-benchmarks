@@ -50,6 +50,14 @@ class WindowTests(unittest.TestCase):
         groups = tracelens_report.group_windows(traces)
         self.assertEqual([[p.name for p in g] for g in groups], [names[:4], names[4:]])
 
+    def test_a_rank_that_finishes_minutes_late_stays_in_its_window(self) -> None:
+        second = 1_000_000_000
+        late = {2: 436 * second}  # an idle DP rank recorded on long after the others
+        names = [f"dp{rank}_pp0_tp0_dcp0_ep{rank}_rank0.{start + late.get(rank, 0) * (start > 100 * second)}.pt.trace.json"
+                 for start in (100 * second, 300 * second) for rank in range(4)]
+        groups = tracelens_report.group_windows([Path(name) for name in names])
+        self.assertEqual([sorted(p.name for p in g) for g in groups], [sorted(names[:4]), sorted(names[4:])])
+
 
 if __name__ == "__main__":
     unittest.main()

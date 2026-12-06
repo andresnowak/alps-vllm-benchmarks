@@ -48,14 +48,16 @@ CAPTURE_LABEL = re.compile(rb'"name": ?"capture_(\d+)_([A-Za-z0-9_]*?)"')
 TRACE_SUFFIXES = (".pt.trace.json", ".pt.trace.json.gz")
 # Graph capture traces match the windows of the pipeline stage that recorded them: the first.
 CAPTURED_STAGE = re.compile(r"(^|_)pp0_")
-# The ranks of one window write their traces within seconds; windows are minutes apart.
-WINDOW_GAP_S = 30
 MERGE_FAILED = "Graph capture merge failed"
 
 
 def trace_time(path: Path) -> int:
     # torch's tensorboard handler names traces <worker>.<time_ns>.pt.trace.json[.gz]
     return int(path.name.split(".")[1])
+
+
+def worker(path: Path) -> str:
+    return f"{path.parent}/{path.name.split('.')[0]}"
 
 
 def capture_label(path: Path) -> tuple[str, str] | None:
@@ -75,11 +77,12 @@ def last_capture_pass(files: list[Path], labels: dict[Path, tuple[str, str] | No
     return files[starts[-1]:]
 
 
-def group_windows(traces: list[Path], gap_s: float = WINDOW_GAP_S) -> list[list[Path]]:
-    """Split window traces of all ranks into windows: a new one after a gap of more than gap_s."""
+def group_windows(traces: list[Path]) -> list[list[Path]]:
+    """Split window traces of all ranks into windows: each rank writes one trace per window, so a
+    new window starts when a rank comes round again (a rank can finish minutes after the others)."""
     groups: list[list[Path]] = []
     for trace in sorted(traces, key=trace_time):
-        if groups and (trace_time(trace) - trace_time(groups[-1][-1])) / 1e9 <= gap_s:
+        if groups and worker(trace) not in {worker(p) for p in groups[-1]}:
             groups[-1].append(trace)
         else:
             groups.append([trace])

@@ -236,7 +236,13 @@ class Windows(threading.Thread):
                 if count != last_count:
                     last_count, last_change = count, time.monotonic()
                 elif count > before and time.monotonic() - last_change >= TRACE_SETTLE_SECONDS:
-                    break
+                    if "stopped_early" in window or "stopped_late" in window:
+                        break
+                    # A rank still recording now ends here. An idle DP rank runs dummy batches, which
+                    # vLLM does not count as steps: it would record for minutes until it gets real
+                    # ones, into a trace of tens of GB. Stopping a rank that has finished does nothing.
+                    window["stopped_late"] = post(self.urls, "stop_profile")
+                    last_change = time.monotonic()
                 elif count == before and self.done.is_set() and "stopped_early" not in window:
                     # The replay ended before the window's steps: no step will end it, so stop it and
                     # keep the steps it recorded.

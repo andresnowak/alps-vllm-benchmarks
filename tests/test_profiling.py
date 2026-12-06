@@ -118,7 +118,8 @@ class WindowTests(unittest.TestCase):
             traces.mkdir()
 
             def start(urls: dict, path: str) -> dict:
-                (traces / f"rank0.{time.monotonic_ns()}.pt.trace.json").write_text("{}")
+                if path == "start_profile":
+                    (traces / f"rank0.{time.monotonic_ns()}.pt.trace.json").write_text("{}")
                 return {"server": 200}
 
             record: dict = {}
@@ -133,6 +134,8 @@ class WindowTests(unittest.TestCase):
         self.assertNotIn("error", record)
         self.assertEqual([(w["kind"], w["trigger"], w["traces"]) for w in record["windows"]],
                          [("peak", "cap", 1), ("drain", "drain", 1)])
+        # Ranks still recording once the traces settle are stopped.
+        self.assertTrue(all("stopped_late" in w for w in record["windows"]))
         self.assertEqual(record["windows"][0]["gauges_start"]["server"]["waiting"], 100)
         self.assertTrue(rows and all("t" in row and "server" in row for row in rows))
 
