@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andres Nowak <noreply@example.invalid>
+Date: Sun, 6 Dec 2026 00:30:00 +0100
+Subject: [PATCH] Record each CUDA graph's warm-up next to its capture
+
+On top of 0006. A graph capture records its launches without running them, so
+on CUDA the capture trace has no kernel names: Kineto's cudaLaunchKernel and
+cuLaunchKernelEx events carry only a correlation id. TraceLens matches a
+multi-stream graph replay to its capture by kernel name, so with MoE overlap
+streams the merge failed on every step (job 5541925).
+
+The eager warm-up just before each capture runs the same forward for the same
+batch descriptor, so its kernels name, in order, the launches the capture
+records. graph_capture_shape() holds one profiler session open across a shape's
+warm-up and capture; graph_capture_warmup() records the warm-up under
+warmup_<tokens>_<mode> in the same trace as capture_<tokens>_<mode>. With
+capture profiling on and more than one rank in the world group, every rank waits
+for the others before each shape, because only rank 0 records and falls behind.
+
+Ported by hand from vllm-project/vllm#63214 (commit b458a55c2774, "[Profiler]
+Record the graph warm-up next to its capture"), which sits on a later revision
+of #54061 than 0006. Only the V2 CudaGraphManager is changed. With
+capture_torch_profiler off nothing changes: the binding's profiler is a no-op
+and no rank waits.
+---
+diff --git a/vllm/profiler/graph_capture.py b/vllm/profiler/graph_capture.py
+--- a/vllm/profiler/graph_capture.py
++++ b/vllm/profiler/graph_capture.py
+@@ -31,11 +31,17 @@
+ class _CaptureBinding:
+     profiler: AbstractContextManager[Any]
+     label_prefix: str | None
++    # Every rank holds the same value: capture profiling is on and there are
++    # peers to keep in step with (see graph_capture_shape).
++    sync_ranks: bool = False
+ 
+ 
+ _active_binding: contextvars.ContextVar[_CaptureBinding | None] = (
+     contextvars.ContextVar("vllm_graph_capture_binding", default=None)
+ )
++_shape_open: contextvars.ContextVar[bool] = contextvars.ContextVar(
++    "vllm_graph_capture_shape_open", default=False
++)
+ 
+ 
+ def _make_profiler(
+@@ -97,6 +103,8 @@
+     binding = _CaptureBinding(
+         profiler=_make_profiler(vllm_config, subsystem),
+         label_prefix=label_prefix,
++        sync_ranks=bool(vllm_config.profiler_config.capture_torch_profiler)
++        and get_world_group().world_size > 1,
+     )
+     token = _active_binding.set(binding)
+     try:
+@@ -105,6 +113,72 @@
+         _active_binding.reset(token)
+ 
+ 
++def _label(kind: str, num_tokens: int, mode: str, binding: _CaptureBinding) -> str:
++    if binding.label_prefix:
++        return f"{kind}_{num_tokens}_{binding.label_prefix}_{mode}"
++    return f"{kind}_{num_tokens}_{mode}"
++
++
++@contextmanager
++def _profiled(binding: _CaptureBinding) -> Iterator[None]:
++    """Enter the binding's profiler, unless a shape session already holds it."""
++    if _shape_open.get():
++        yield
++        return
++    token = _shape_open.set(True)
++    try:
++        with binding.profiler:
++            yield
++    finally:
++        _shape_open.reset(token)
++
++
++@contextmanager
++def graph_capture_shape() -> Iterator[None]:
++    """Hold one profiler session open across a graph shape's warm-up and capture.
++
++    Without it each ``graph_capture_step`` opens its own session. Inside it,
++    ``graph_capture_warmup`` and ``graph_capture_step`` record into the same
++    session, so a shape's warm-up and capture land in one trace file. Does
++    nothing outside a ``graph_capture_profiler`` block.
++
++    With capture profiling on, every rank also waits for the others before the
++    shape starts. Only rank 0 records the capture, and saving each shape's trace
++    makes it slower than its peers, which otherwise run ahead.
++    """
++    binding = _active_binding.get()
++    if binding is None:
++        yield
++        return
++    if binding.sync_ranks and not _shape_open.get():
++        get_world_group().barrier()
++    with _profiled(binding):
++        yield
++
++
++@contextmanager
++def graph_capture_warmup(num_tokens: int, mode: str) -> Iterator[None]:
++    """Profile the eager warm-up that precedes a graph shape's capture.
++
++    Records a ``warmup_{num_tokens}_{mode}`` annotation (with the binding's
++    prefix, as ``graph_capture_step`` does). A captured graph records its
++    launches without running them, so the capture alone carries no kernel
++    names; the warm-up runs the same forward eagerly for the same batch
++    descriptor, so its kernels name the launches the capture records. Use it
++    inside ``graph_capture_shape`` so both land in the same trace. Does nothing
++    outside a ``graph_capture_profiler`` block.
++    """
++    binding = _active_binding.get()
++    if binding is None:
++        yield
++        return
++    with (
++        _profiled(binding),
++        torch.profiler.record_function(_label("warmup", num_tokens, mode, binding)),
++    ):
++        yield
++
++
+ @contextmanager
+ def graph_capture_step(num_tokens: int, mode: str) -> Iterator[None]:
+     """Profile the capture of a single graph shape.
+@@ -112,16 +186,16 @@
+     Records a ``capture_{num_tokens}_{mode}`` annotation, or
+     ``capture_{num_tokens}_{label_prefix}_{mode}`` when the active binding
+     sets a prefix. Does nothing outside a ``graph_capture_profiler`` block, so
+-    capture loops can call this unconditionally.
++    capture loops can call this unconditionally. Inside ``graph_capture_shape``
++    it records into that shape's session instead of opening its own.
+     """
+     binding = _active_binding.get()
+     if binding is None:
+         yield
+         return
+ 
+-    if binding.label_prefix:
+-        label = f"capture_{num_tokens}_{binding.label_prefix}_{mode}"
+-    else:
+-        label = f"capture_{num_tokens}_{mode}"
+-    with binding.profiler, torch.profiler.record_function(label):
++    with (
++        _profiled(binding),
++        torch.profiler.record_function(_label("capture", num_tokens, mode, binding)),
++    ):
+         yield
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -32,7 +32,11 @@
+ from vllm.logger import init_logger
+ from vllm.model_executor.offloader.base import get_offloader
+ from vllm.platforms import current_platform
+-from vllm.profiler.graph_capture import graph_capture_step
++from vllm.profiler.graph_capture import (
++    graph_capture_shape,
++    graph_capture_step,
++    graph_capture_warmup,
++)
+ from vllm.sequence import IntermediateTensors
+ from vllm.utils.math_utils import round_up
+ from vllm.utils.torch_utils import current_stream
+@@ -436,63 +440,67 @@
+                 if is_global_first_rank():
+                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
+                 for desc in descs:
+-                    # Prepare inputs and get forward function
+-                    forward_fn = create_forward_fn(desc, warmup=True)
+-
+-                    # Warmup
+-                    forward_fn(CUDAGraphMode.NONE)
++                    with graph_capture_shape():
++                        # Prepare inputs and get forward function
++                        forward_fn = create_forward_fn(desc, warmup=True)
++
++                        # Warmup. Profiled into the same trace as the capture: it runs
++                        # eagerly what the capture records, so its kernels name the
++                        # launches the capture records.
++                        with graph_capture_warmup(desc.num_tokens, desc.cg_mode.name):
++                            forward_fn(CUDAGraphMode.NONE)
+ 
+-                    # Capture
+-                    logger.debug(
+-                        "CG Capture: mode=%s, batch_desc=%s",
+-                        desc.cg_mode.name,
+-                        desc,
+-                    )
+-                    if (
+-                        desc.cg_mode == CUDAGraphMode.PIECEWISE
+-                        and not self.use_breakable_cg
+-                    ):
+-                        with graph_capture_step(desc.num_tokens, desc.cg_mode.name):
+-                            forward_fn(CUDAGraphMode.PIECEWISE)
+-                    else:
+-                        # Capture with fresh attention state.
+-                        forward_fn = create_forward_fn(desc, warmup=False)
+-                        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                        # Capture
++                        logger.debug(
++                            "CG Capture: mode=%s, batch_desc=%s",
++                            desc.cg_mode.name,
++                            desc,
++                        )
++                        if (
++                            desc.cg_mode == CUDAGraphMode.PIECEWISE
++                            and not self.use_breakable_cg
++                        ):
+                             with graph_capture_step(desc.num_tokens, desc.cg_mode.name):
+                                 forward_fn(CUDAGraphMode.PIECEWISE)
+-                            continue
+-                        assert desc not in self.graphs, (
+-                            f"Graph already captured for {desc}"
+-                        )
+-                        graph = torch.cuda.CUDAGraph()
+-                        # Sync offloader's copy stream before capture.
+-                        # Ensure any pre-capture prefetches from offloader are complete.
+-                        get_offloader().sync_prev_onload()
+-                        if self.pool is not None:
+-                            set_graph_pool_id(self.pool)
+                         else:
+-                            set_graph_pool_id(current_platform.graph_pool_handle())
+-                        if self._capture_mem_samples is not None:
+-                            torch.accelerator.synchronize()
+-                            free_before = torch.accelerator.get_memory_info()[0]
+-                        with (
+-                            graph_capture_step(desc.num_tokens, desc.cg_mode.name),
+-                            torch.cuda.graph(
+-                                graph, self.pool, stream=self._capture_stream(desc)
+-                            ),
+-                        ):
+-                            forward_fn(CUDAGraphMode.NONE)
+-                            # Join offloader's copy stream after forward to avoid
+-                            # unjoined stream error. The last layer's start_prefetch
+-                            # forks copy_stream, but wait_prefetch only happens in
+-                            # the next forward pass.
+-                            get_offloader().join_after_forward()
+-                        if self._capture_mem_samples is not None:
+-                            torch.accelerator.synchronize()
+-                            free_after = torch.accelerator.get_memory_info()[0]
+-                            self._capture_mem_samples.append(free_before - free_after)
+-                        self.graphs[desc] = graph
+-                        compilation_counter.num_cudagraph_captured += 1
++                            # Capture with fresh attention state.
++                            forward_fn = create_forward_fn(desc, warmup=False)
++                            if desc.cg_mode == CUDAGraphMode.PIECEWISE:
++                                with graph_capture_step(desc.num_tokens, desc.cg_mode.name):
++                                    forward_fn(CUDAGraphMode.PIECEWISE)
++                                continue
++                            assert desc not in self.graphs, (
++                                f"Graph already captured for {desc}"
++                            )
++                            graph = torch.cuda.CUDAGraph()
++                            # Sync offloader's copy stream before capture.
++                            # Ensure any pre-capture prefetches from offloader are complete.
++                            get_offloader().sync_prev_onload()
++                            if self.pool is not None:
++                                set_graph_pool_id(self.pool)
++                            else:
++                                set_graph_pool_id(current_platform.graph_pool_handle())
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_before = torch.accelerator.get_memory_info()[0]
++                            with (
++                                graph_capture_step(desc.num_tokens, desc.cg_mode.name),
++                                torch.cuda.graph(
++                                    graph, self.pool, stream=self._capture_stream(desc)
++                                ),
++                            ):
++                                forward_fn(CUDAGraphMode.NONE)
++                                # Join offloader's copy stream after forward to avoid
++                                # unjoined stream error. The last layer's start_prefetch
++                                # forks copy_stream, but wait_prefetch only happens in
++                                # the next forward pass.
++                                get_offloader().join_after_forward()
++                            if self._capture_mem_samples is not None:
++                                torch.accelerator.synchronize()
++                                free_after = torch.accelerator.get_memory_info()[0]
++                                self._capture_mem_samples.append(free_before - free_after)
++                            self.graphs[desc] = graph
++                            compilation_counter.num_cudagraph_captured += 1
+ 
+         self._graphs_captured = True
+ 
