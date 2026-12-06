@@ -102,10 +102,13 @@ SERVER_COMMAND=(vllm serve "${CONFIG_ARGS[@]}")
 # Profilers (scripts/profiling.py); the traces of this node go to PROFILE_DIR. The nsys layer
 # (NSYS_PROFILE=1, profiler-config cuda) wraps the server in Nsight Systems, which records the
 # first window only (repeat mode crashes nsys 2026.3.1). Otherwise the torch profiler is armed:
-# CUDA activity, plus CPU activity unless TORCH_PROFILE_CPU=0, no stacks, plain JSON,
-# TORCH_PROFILE_STEPS steps per window. CPU activity is what makes vLLM label each step in the trace
-# (detailed annotation: execute_<tokens>_context_<requests>(sq.. sk..)_generation_<requests>(sq.. sk..));
-# it adds the profiler's own host cost to the window.
+# CUDA activity, plus CPU activity unless TORCH_PROFILE_CPU=0, plain JSON, TORCH_PROFILE_STEPS steps
+# per window. CPU activity is what makes vLLM label each step in the trace (detailed annotation:
+# execute_<tokens>_context_<requests>(sq.. sk..)_generation_<requests>(sq.. sk..)); it adds the
+# profiler's own host cost to the window. TORCH_PROFILE_STACKS=1 adds Python call stacks and input
+# shapes to each op, and TORCH_PROFILE_CAPTURE=1 also profiles CUDA graph capture at startup (traces in
+# torch/capture_traces/), so a tool such as TraceLens can map each kernel a graph replays back to the
+# op that launched it. Both make traces larger; serve.sbatch turns both on by default.
 PROFILE_DIR="${PROFILE_ROOT:-${LOGDIR}/profiles}/run-${SLURM_JOB_ID}/${role}-node${NODE_RANK}"
 if [[ "${NSYS_PROFILE:-0}" == "1" ]]; then
   mkdir -p "${PROFILE_DIR}/nsys"
@@ -120,8 +123,10 @@ elif [[ "${TORCH_PROFILE:-0}" == "1" ]]; then
   mkdir -p "${PROFILE_DIR}/torch"
   activities='["CUDA"]'
   [[ "${TORCH_PROFILE_CPU:-1}" == "1" ]] && activities='["CPU","CUDA"]'
-  SERVER_COMMAND+=(--profiler-config "$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_activities":%s,"torch_profiler_with_stack":false,"torch_profiler_dump_cuda_time_total":false,"torch_profiler_use_gzip":false,"detailed_trace_annotation":true,"ignore_frontend":true,"max_iterations":%d}' \
-    "${PROFILE_DIR}/torch" "${activities}" "${TORCH_PROFILE_STEPS:?TORCH_PROFILE_STEPS is required}")")
+  stacks=false; [[ "${TORCH_PROFILE_STACKS:-0}" == "1" ]] && stacks=true
+  capture=false; [[ "${TORCH_PROFILE_CAPTURE:-0}" == "1" ]] && capture=true
+  SERVER_COMMAND+=(--profiler-config "$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_activities":%s,"torch_profiler_with_stack":%s,"torch_profiler_record_shapes":%s,"capture_torch_profiler":%s,"torch_profiler_dump_cuda_time_total":false,"torch_profiler_use_gzip":false,"detailed_trace_annotation":true,"ignore_frontend":true,"max_iterations":%d}' \
+    "${PROFILE_DIR}/torch" "${activities}" "${stacks}" "${stacks}" "${capture}" "${TORCH_PROFILE_STEPS:?TORCH_PROFILE_STEPS is required}")")
 fi
 
 # Step log (tools/vllm-step-log, scripts/steps.py): the API server writes one JSON line per engine

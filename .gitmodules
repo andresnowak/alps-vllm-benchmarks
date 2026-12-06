@@ -1,3 +1,6 @@
 [submodule "third_party/uccl"]
 	path = third_party/uccl
 	url = https://github.com/uccl-project/uccl.git
+[submodule "third_party/tracelens"]
+	path = third_party/tracelens
+	url = https://github.com/AMD-AGI/TraceLens.git

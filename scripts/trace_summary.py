@@ -59,6 +59,7 @@ GAP_US = 20.0
 HISTOGRAM_US = 5.0
 HISTOGRAM = ((5.0, 20.0), (20.0, 100.0), (100.0, 1000.0), (1000.0, float("inf")))
 LONGEST = 10
+CAPTURE_TRACES = "capture_traces"  # vLLM capture_torch_profiler writes here, under torch_profiler_dir
 STEPS_FROM = ("device-to-host copies after GEMM/MoE work (approximate: on a last PP stage it can count more "
               "forward passes than engine steps)")
 LABELS_FROM = "vLLM step labels (the model run of each engine step)"
@@ -336,7 +337,9 @@ def compare_ranks(traces: list[dict[str, Any]], raw: list[dict[str, Any]] | None
 # one row per labelled step of every trace (`step_sink`, for steps.jsonl).
 def summarize(directory: Path, instances: list[dict[str, Any]] | None = None,
               step_sink: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    files = sorted(p for p in directory.rglob("*") if p.name.endswith((".pt.trace.json", ".pt.trace.json.gz")))
+    # capture_traces/ holds vLLM's CUDA graph capture traces (TORCH_PROFILE_CAPTURE), not windows.
+    files = sorted(p for p in directory.rglob("*") if p.name.endswith((".pt.trace.json", ".pt.trace.json.gz"))
+                   and CAPTURE_TRACES not in p.parts)
     traces = [s for s in map(summarize_file, files) if s]
     windows = compare_ranks(traces, instances)
     for trace in traces:

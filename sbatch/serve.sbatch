@@ -159,7 +159,15 @@ CLIENT_CACHE="${CLIENT_CACHE:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/c
 PROFILE_ROOT="${PROFILE_ROOT:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/profiles}"
 TORCH_PROFILE="${TORCH_PROFILE:-1}"
 TORCH_PROFILE_STEPS="${TORCH_PROFILE_STEPS:-50}"
-export PROFILE_ROOT TORCH_PROFILE TORCH_PROFILE_STEPS
+# The windows also record call stacks and input shapes (TORCH_PROFILE_STACKS), and vLLM profiles CUDA
+# graph capture with each graph's eager warm-up (TORCH_PROFILE_CAPTURE; runtime patches vllm/0006 and
+# 0007). With both, TraceLens (scripts/tracelens_report.py, after the suite) maps every kernel a graph
+# replays to its op and shapes. Startup takes about 7 min longer (both capture passes are profiled) and
+# the gzipped traces of a node and run grow from tens of MB to about 1 GB. 0 turns either off.
+TORCH_PROFILE_STACKS="${TORCH_PROFILE_STACKS:-1}"
+TORCH_PROFILE_CAPTURE="${TORCH_PROFILE_CAPTURE:-1}"
+TRACELENS_CACHE="${TRACELENS_CACHE:-/ritom/scratch/cscs/${USER}/alps-vllm-benchmarks/tracelens}"
+export PROFILE_ROOT TORCH_PROFILE TORCH_PROFILE_STEPS TORCH_PROFILE_STACKS TORCH_PROFILE_CAPTURE
 # Step log (tools/vllm-step-log, scripts/steps.py): one JSON line per engine step for the whole
 # run, beside the traces; benchmark.py cuts it into each pass and profile replay. STEP_LOG=0 skips it.
 STEP_LOG="${STEP_LOG:-1}"
@@ -468,6 +476,12 @@ if [[ -n "${BENCHMARK_SUITE:-}" ]]; then
         "${WORKER_ARGS[@]}" -u /usr/bin/env python3 "${ROOT}/scripts/nsys_summary.py" \
         "${PROFILE_RUN_DIR}" --output "${PROFILE_RUN_DIR}/nsys-summary.json" || status "nsys summary failed"
     fi
+    # TraceLens reports for every window (scripts/tracelens_report.py): per op and shape, with the
+    # CUDA graphs resolved where capture traces exist, and per collective across the ranks, in
+    # tracelens/. A failed report does not fail the job.
+    "${ROOT}/scripts/tracelens_report.py" "${PROFILE_RUN_DIR}" --cache "${TRACELENS_CACHE}" \
+      ${TRACELENS_GPU:+--gpu "${TRACELENS_GPU}"} \
+      || status "TraceLens reports failed"
     # The windows write plain JSON, which flushes in about 0.4 s instead of 5 s; compress it now, and
     # the whole-run step log too (benchmark.py has cut its passes and replays into the run's raw/).
     find "${PROFILE_RUN_DIR}" \( -name '*.pt.trace.json' -o -name 'steps-*.jsonl' \) -exec gzip -q {} +

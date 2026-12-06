@@ -1,0 +1,274 @@
+From bbcfd57aa883db2bfce26d8f8b255ea186dddfd0 Mon Sep 17 00:00:00 2001
+From: Andres Nowak <noreply@example.invalid>
+Date: Sun, 6 Dec 2026 00:55:32 +0100
+Subject: [PATCH] Name CUDA capture launches from the graph's warm-up
+
+A graph capture records launches without running them. HIP launch events
+carry the kernel name (args.kernel); CUDA ones (cudaLaunchKernel,
+cuLaunchKernelEx) carry only a correlation id. A multi-stream replay is
+matched to its capture by kernel name, so on CUDA the merge stopped with
+"multistream graph root ... but capture kernel names are absent" on every
+step of a vLLM MoE model whose decode graphs use three streams.
+
+vLLM can record each graph's eager warm-up in the same trace as its capture
+(warmup_<tokens>_<mode>, vllm-project/vllm#63214). Its launches ran, so
+they name their kernels, in the order the capture records them. When a
+capture trace has warm-up annotations, pair its warm-up and capture
+launches in host order by launch site (launch API and the nearest enclosing
+op or Python frame) with a sequence alignment, since a piecewise capture
+records only the pieces between attention calls, and copy each kernel name
+onto the capture launch as args.kernel. Launches that already carry a name
+are left alone. align_streams still checks the names against the replay,
+so a wrong pairing fails the merge instead of mislabelling kernels.
+---
+ .../trace_capture_merge_experimental.py       | 108 ++++++++++++++++++
+ tests/test_capture_warmup_names.py            | 104 +++++++++++++++++
+ 2 files changed, 212 insertions(+)
+ create mode 100644 tests/test_capture_warmup_names.py
+
+diff --git a/TraceLens/Trace2Tree/trace_capture_merge_experimental.py b/TraceLens/Trace2Tree/trace_capture_merge_experimental.py
+index 4b2f18d3..61c8d169 100644
+--- a/TraceLens/Trace2Tree/trace_capture_merge_experimental.py
++++ b/TraceLens/Trace2Tree/trace_capture_merge_experimental.py
+@@ -16,6 +16,7 @@ model suitable for performance analysis.
+ """
+ 
+ from collections import Counter, OrderedDict, deque, defaultdict
++from difflib import SequenceMatcher
+ from typing import Dict, List, Optional, Tuple
+ import json
+ import os
+@@ -52,6 +53,108 @@ KERNELLESS_DISPATCH_GRAPH_NAMES = {
+ }
+ 
+ 
++# vLLM records each graph's eager warm-up next to its capture, under
++# warmup_<tokens>_<mode> (vllm-project/vllm#63214).
++WARMUP_ANNOTATION = re.compile(r"^warmup_\d+_")
++HOST_LAUNCH_CATEGORIES = ("cuda_runtime", "cuda_driver")
++# Frames that name the code a launch came from, the same in warm-up and capture.
++LAUNCH_SITE_CATEGORIES = ("cpu_op", "python_function")
++
++
++def _is_kernel_launch(event):
++    """A host kernel launch (cudaLaunchKernel, cuLaunchKernelEx, hipLaunchKernel, ...)."""
++    name = event.get("name", "")
++    return (
++        event.get("cat") in HOST_LAUNCH_CATEGORIES
++        and "Launch" in name
++        and "GraphLaunch" not in name
++    )
++
++
++def _launch_site(tree, event):
++    """The launch API and the nearest enclosing op or Python frame of a launch."""
++    parent_uid = event.get("parent")
++    while parent_uid is not None:
++        parent = tree.events_by_uid[parent_uid]
++        if parent.get("cat") in LAUNCH_SITE_CATEGORIES:
++            return event["name"], parent["name"]
++        parent_uid = parent.get("parent")
++    return event["name"], None
++
++
++def _launched_kernel_name(tree, event):
++    for child_uid in event.get("children", []):
++        child = tree.events_by_uid[child_uid]
++        if child.get("cat") in GPU_KERNEL_CATEGORIES:
++            return child["name"]
++    return None
++
++
++def _within(event, spans):
++    return any(start <= event["ts"] <= end for start, end in spans)
++
++
++def name_capture_launches_from_warmup(capture_tree, capture_roots):
++    """Copy kernel names from a shape's eager warm-up onto its capture launches.
++
++    A graph capture records launches without running them. HIP launch events
++    carry the kernel name (args.kernel); CUDA ones (cudaLaunchKernel,
++    cuLaunchKernelEx) carry only a correlation id, so a multi-stream replay
++    cannot be matched to its capture by name. When the capture trace also holds
++    the eager warm-up of the same shape (``warmup_<tokens>_<mode>``), its
++    launches ran and name their kernels, in the order the capture records them.
++
++    Warm-up and capture launches are paired in host order by launch site (the
++    launch API and the nearest enclosing op or Python frame), with a sequence
++    alignment: a piecewise capture records only the pieces between its
++    attention calls, which the warm-up runs too. Launches that already carry
++    args.kernel are left alone. The names are checked again when the capture is
++    aligned to the replay (align_streams), so a wrong pairing fails the merge
++    rather than mislabelling kernels.
++
++    Returns ``(named, total)``: capture launches named and capture launches
++    without a kernel name before the call.
++    """
++    warmup_spans = [
++        (e["ts"], e["ts"] + e.get("dur", 0))
++        for e in capture_tree.events
++        if e.get("cat") == "user_annotation"
++        and WARMUP_ANNOTATION.match(e.get("name", ""))
++    ]
++    capture_spans = [(r["ts"], r["ts"] + r["dur"]) for r in capture_roots]
++    unnamed = [
++        e
++        for e in capture_tree.events
++        if _is_kernel_launch(e)
++        and "kernel" not in e.get("args", {})
++        and _within(e, capture_spans)
++    ]
++    if not warmup_spans or not unnamed:
++        return 0, len(unnamed)
++    warmup = []
++    for e in capture_tree.events:
++        if _is_kernel_launch(e) and _within(e, warmup_spans):
++            kernel = _launched_kernel_name(capture_tree, e)
++            if kernel is not None:
++                warmup.append((e, kernel))
++    warmup.sort(key=lambda item: item[0]["ts"])
++    unnamed.sort(key=lambda e: e["ts"])
++
++    matcher = SequenceMatcher(
++        None,
++        [_launch_site(capture_tree, e) for e, _ in warmup],
++        [_launch_site(capture_tree, e) for e in unnamed],
++        autojunk=False,
++    )
++    named = 0
++    for block in matcher.get_matching_blocks():
++        for k in range(block.size):
++            event = unnamed[block.b + k]
++            event["args"] = {**event.get("args", {}), "kernel": warmup[block.a + k][1]}
++            named += 1
++    return named, len(unnamed)
++
++
+ def get_subtree_events(tree, event, cat_filter=None, name_filter=None):
+     list_events = []
+     list_filtered_events = []
+@@ -491,6 +594,11 @@ def _get_cached_capture_tree(key, filepath):
+     print("Loading capture trace: {} (key={})".format(filepath, key[0]))
+     capture_tree = _load_trace_tree_from_file(filepath, add_python_func=True)
+     capture_roots = find_capture_roots(capture_tree)
++    named, unnamed = name_capture_launches_from_warmup(capture_tree, capture_roots)
++    if unnamed:
++        print(
++            "Named {}/{} capture launches from the graph warm-up".format(named, unnamed)
++        )
+ 
+     capture_root_data = []
+     for c_root in capture_roots:
+diff --git a/tests/test_capture_warmup_names.py b/tests/test_capture_warmup_names.py
+new file mode 100644
+index 00000000..5a2c7e8b
+--- /dev/null
++++ b/tests/test_capture_warmup_names.py
+@@ -0,0 +1,104 @@
++###############################################################################
++# Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
++#
++# See LICENSE for license information.
++###############################################################################
++
++"""Tests for naming CUDA capture launches from the graph's eager warm-up."""
++
++from types import SimpleNamespace
++
++from TraceLens.Trace2Tree.trace_capture_merge_experimental import (
++    UID,
++    capture_has_kernel_names,
++    name_capture_launches_from_warmup,
++)
++
++
++def _tree(events):
++    return SimpleNamespace(events=events, events_by_uid={e[UID]: e for e in events})
++
++
++def _op(uid, name, ts, cat="cpu_op"):
++    return {UID: uid, "name": name, "ts": ts, "dur": 5, "cat": cat}
++
++
++def _launch(uid, ts, parent, api="cudaLaunchKernel", kernel_uid=None):
++    event = {
++        UID: uid,
++        "name": api,
++        "ts": ts,
++        "dur": 1,
++        "cat": "cuda_runtime",
++        "parent": parent,
++        "args": {"correlation": uid},
++    }
++    if kernel_uid is not None:
++        event["children"] = [kernel_uid]
++    return event
++
++
++def _kernel(uid, name, ts):
++    return {UID: uid, "name": name, "ts": ts, "dur": 2, "cat": "kernel", "args": {}}
++
++
++def _piecewise_shape():
++    """Warm-up runs gemm, attention, add; the piecewise capture records gemm and add."""
++    events = [
++        {
++            UID: 1,
++            "name": "warmup_8_PIECEWISE",
++            "ts": 0,
++            "dur": 100,
++            "cat": "user_annotation",
++        },
++        _op(2, "aten::mm", 10),
++        _launch(3, 11, 2, kernel_uid=4),
++        _kernel(4, "gemm_kernel", 12),
++        _op(5, "attn.py(10): forward", 20, cat="python_function"),
++        _launch(6, 21, 5, api="cuLaunchKernelEx", kernel_uid=7),
++        _kernel(7, "attn_kernel", 22),
++        _op(8, "aten::add", 30),
++        _launch(9, 31, 8, kernel_uid=10),
++        _kernel(10, "add_kernel", 32),
++        _op(11, "aten::mm", 210),
++        _launch(12, 211, 11),
++        _op(13, "aten::add", 230),
++        _launch(14, 231, 13),
++    ]
++    roots = [
++        {UID: 99, "name": "CaptureRoot", "ts": 200, "dur": 100, "cat": "cuda_runtime"}
++    ]
++    return _tree(events), roots
++
++
++def test_capture_launches_take_the_warmup_kernel_names_in_order():
++    tree, roots = _piecewise_shape()
++    assert name_capture_launches_from_warmup(tree, roots) == (2, 2)
++    capture = [tree.events_by_uid[12], tree.events_by_uid[14]]
++    assert [e["args"]["kernel"] for e in capture] == ["gemm_kernel", "add_kernel"]
++    assert capture_has_kernel_names(capture)
++
++
++def test_without_a_warmup_nothing_is_named():
++    tree, roots = _piecewise_shape()
++    tree.events.remove(tree.events_by_uid[1])
++    assert name_capture_launches_from_warmup(tree, roots) == (0, 2)
++    assert "kernel" not in tree.events_by_uid[12]["args"]
++
++
++def test_launches_that_already_name_their_kernel_are_left_alone():
++    tree, roots = _piecewise_shape()
++    for uid in (12, 14):
++        tree.events_by_uid[uid]["args"]["kernel"] = "hip_named"
++    assert name_capture_launches_from_warmup(tree, roots) == (0, 0)
++    assert tree.events_by_uid[12]["args"]["kernel"] == "hip_named"
++
++
++def test_a_launch_site_the_warmup_never_ran_stays_unnamed():
++    tree, roots = _piecewise_shape()
++    tree.events.append(_op(15, "aten::cat", 250))
++    tree.events.append(_launch(16, 251, 15))
++    tree.events_by_uid.update({15: tree.events[-2], 16: tree.events[-1]})
++    assert name_capture_launches_from_warmup(tree, roots) == (2, 3)
++    assert "kernel" not in tree.events_by_uid[16]["args"]
+-- 
+2.43.0
+
