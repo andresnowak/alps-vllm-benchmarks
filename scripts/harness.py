@@ -163,6 +163,9 @@ def collect(state: dict[str, dict[str, Any]]) -> None:
                    frontier=verdict(manifest["run_id"], record.get("target")))
             continue
         error = (manifest or {}).get("error_class") or ((job_event(record["job"]) or {}).get("error")) or {}
+        if error.get("type") == "time-limit" and ((manifest or {}).get("stages") or {}).get("measurement_completed_at"):
+            # The timed points had finished: the same suite under the same limit runs out of time again.
+            error = {**error, "retriable": False, "measurement_completed": True}
         if error.get("retriable") and record["attempts"] <= loop_config.settings()["retries"]:
             append(record["id"], "queued", retry_of=record["job"], error=error)
         else:

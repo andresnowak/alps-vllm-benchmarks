@@ -116,6 +116,18 @@ class HarnessTests(Base):
             harness.tick(submit=True)
         self.assertEqual(self.state(flaky)["state"], "failed")
 
+    def test_a_time_limit_after_the_timed_points_is_not_retried(self) -> None:
+        slow, hung = self.propose(), self.propose(suite="benchmarks/pareto-decode.tsv")
+        harness.tick(submit=True)
+        jobs = {self.state(slow)["job"]: {"status": "running", "stages": {"measurement_completed_at": "2026-12-06T19:28:28Z"}},
+                self.state(hung)["job"]: {"status": "running", "stages": {}}}
+        limit = {"error": {"type": "time-limit", "retriable": True}}
+        with mock.patch.object(harness, "run_of_job", jobs.get), mock.patch.object(harness, "job_event", lambda job: limit):
+            harness.tick(submit=False)
+        self.assertEqual(self.state(slow)["state"], "failed")
+        self.assertTrue(self.state(slow)["error"]["measurement_completed"])
+        self.assertEqual(self.state(hung)["state"], "queued")  # stopped before its timed points finished: retried
+
 
 class CancelTests(Base):
     def test_a_cancelled_experiment_is_never_submitted_or_analysed(self) -> None:
