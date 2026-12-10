@@ -69,6 +69,10 @@ fi
 if [[ -n "${UCCL_OVERLAY:-}" ]]; then
   export PYTHONPATH="${UCCL_OVERLAY}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
+# Likewise a vLLM overlay (serve.sbatch, VLLM_OVERLAY) shadows the image's vllm package.
+if [[ -n "${VLLM_OVERLAY:-}" ]]; then
+  export PYTHONPATH="${VLLM_OVERLAY}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
 # Apply the selected git patches to this container's packages before anything imports them; a
 # patch that neither applies nor is already in the image stops the node here.
 PATCH_STATUS="${LOGDIR}/patches-${role}-node${NODE_RANK}.json"
@@ -121,11 +125,13 @@ if [[ "${NSYS_PROFILE:-0}" == "1" ]]; then
   )
 elif [[ "${TORCH_PROFILE:-0}" == "1" ]]; then
   mkdir -p "${PROFILE_DIR}/torch"
-  activities='["CUDA"]'
-  [[ "${TORCH_PROFILE_CPU:-1}" == "1" ]] && activities='["CPU","CUDA"]'
+  # Unset, vLLM records CPU and CUDA activity. Only a CUDA-only trace sets it: some vLLM builds
+  # do not know the setting and refuse to start.
+  activities=''
+  [[ "${TORCH_PROFILE_CPU:-1}" == "1" ]] || activities='"torch_profiler_activities":["CUDA"],'
   stacks=false; [[ "${TORCH_PROFILE_STACKS:-0}" == "1" ]] && stacks=true
   capture=false; [[ "${TORCH_PROFILE_CAPTURE:-0}" == "1" ]] && capture=true
-  SERVER_COMMAND+=(--profiler-config "$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_activities":%s,"torch_profiler_with_stack":%s,"torch_profiler_record_shapes":%s,"capture_torch_profiler":%s,"torch_profiler_dump_cuda_time_total":false,"torch_profiler_use_gzip":false,"detailed_trace_annotation":true,"ignore_frontend":true,"max_iterations":%d}' \
+  SERVER_COMMAND+=(--profiler-config "$(printf '{"profiler":"torch","torch_profiler_dir":"%s",%s"torch_profiler_with_stack":%s,"torch_profiler_record_shapes":%s,"capture_torch_profiler":%s,"torch_profiler_dump_cuda_time_total":false,"torch_profiler_use_gzip":false,"detailed_trace_annotation":true,"ignore_frontend":true,"max_iterations":%d}' \
     "${PROFILE_DIR}/torch" "${activities}" "${stacks}" "${stacks}" "${capture}" "${TORCH_PROFILE_STEPS:?TORCH_PROFILE_STEPS is required}")")
 fi
 

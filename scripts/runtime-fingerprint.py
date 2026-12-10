@@ -119,6 +119,21 @@ def uccl_overlay() -> dict[str, Any] | None:
     }
 
 
+# Check that Python resolves vllm from the vLLM overlay; its version is in "packages".
+def vllm_overlay() -> dict[str, Any] | None:
+    root = os.getenv("VLLM_OVERLAY")
+    if not root:
+        return None
+    import importlib.util
+
+    overlay = Path(root).resolve()
+    spec = importlib.util.find_spec("vllm")
+    origin = Path(spec.origin).resolve() if spec and spec.origin else None
+    if origin is None or not origin.is_relative_to(overlay):
+        raise RuntimeError(f"vllm resolves to {origin}, not the vLLM overlay {overlay}")
+    return {"path": str(overlay), "module": str(origin)}
+
+
 # Capture runtime identity and the exact server command for one node.
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -151,6 +166,7 @@ def main() -> None:
         "packages": distribution_versions(RUNTIME_PACKAGES),
         "accelerator": accelerator_identity(),
         "uccl_overlay": uccl_overlay(),
+        "vllm_overlay": vllm_overlay(),
         "runtime_patches": patches,
         "environment": environment,
         "jit_cache": jit_cache,
