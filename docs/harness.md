@@ -15,7 +15,7 @@ flowchart TB
         direction LR
         K{Check} <--> L[(Ledger)] <--> C[Collect + frontier]
     end
-    subgraph Agent[Agent: claude -p / pi -p]
+    subgraph Agent[Agent: claude -p / pi -p / agy -p]
         direction LR
         A([Analyse]) --> N[/Notes + proposals/] --> NT[(Notes)]
     end
@@ -155,6 +155,9 @@ Every number the loop decides with is a setting (`scripts/loop_config.py`): node
 | `opus-5.5` (default) | `claude -p` | `claude-opus-5-5` |
 | `sol-6.2` | `pi -p` | `openai-codex/gpt-6.2-sol` |
 | `luna-6` | `pi -p` | `openai-codex/gpt-6-luna` |
+| `gemini-4-neon` | `agy -p` | `gemini-4-neon` |
+| `gemini-4-hydrogen` | `agy -p` | `gemini-4-hydrogen` |
+| `gemini-4-carbon` | `agy -p` | `gemini-4-carbon` |
 
 The thinking effort is the setting `effort` (default medium).
 
@@ -165,7 +168,10 @@ The thinking effort is the setting `effort` (default medium).
   limit. See [The sandbox](#the-sandbox).
 - It answers with JSON: notes, verdict, bottleneck, proposals, stop.
 - The driver writes the notes to the run's `NOTES.md` and adds the proposals, with the run as their parent.
-- Stdin is closed for both CLIs. Pi waits for piped input otherwise.
+- Stdin is closed for every CLI. Pi waits for piped input otherwise.
+- agy runs with `--dangerously-skip-permissions`: in print mode it would otherwise wait for an
+  approval of each tool call. The sandbox decides what the tools can change, as for the others.
+  agy names its own conversations, so `harness.py open` starts a new agy session each time.
 
 What the agent gets:
 

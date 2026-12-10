@@ -680,7 +680,8 @@ def open_session(args: argparse.Namespace) -> None:
     with locked():
         record = record_in(args.id, "kernel-work")
         spec = harness_agent.AGENTS[agent]
-        resume = record.get("session") if record.get("agent") == agent else None
+        # agy names its own conversations, so its sessions start again instead of resuming.
+        resume = record.get("session") if record.get("agent") == agent and spec["cli"] != "agy" else None
         session = resume or str(uuid.uuid4())
         path = brief(record)
         append(args.id, "kernel-work", agent=agent, session=session, brief=str(path))
@@ -688,6 +689,8 @@ def open_session(args: argparse.Namespace) -> None:
     if spec["cli"] == "claude":
         command = (["claude", "--resume", session] if resume else
                    ["claude", "--model", spec["model"], "--effort", effort, "--session-id", session, start])
+    elif spec["cli"] == "agy":
+        command = ["agy", "--model", spec["model"], "--effort", effort, "-i", start]
     else:
         command = ["pi", "--model", spec["model"], "--thinking", effort, "--session-id", session,
                    *([] if resume else [start])]

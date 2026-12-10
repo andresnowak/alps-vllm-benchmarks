@@ -3,8 +3,8 @@
 The agent gets the run, its frontier position and what it may propose (scripts/
 harness-analysis-prompt.md), and answers with JSON: the notes for the run's NOTES.md, a verdict,
 the bottleneck class, and at most two proposals; the driver writes the notes and adds the proposals
-to the ledger. The agent runs through Claude Code (`claude -p`) or Pi (`pi -p`); AGENTS lists the
-models.
+to the ledger. The agent runs through Claude Code (`claude -p`), Pi (`pi -p`) or Antigravity
+(`agy -p`); AGENTS lists the models.
 
 It has every tool (shell, Python through uv, file edits) inside a bubblewrap sandbox (`sandbox`):
 it reads the whole file system, but writes only in its work folder (notes/<run>/analysis/<id>/,
@@ -37,6 +37,9 @@ AGENTS = {
     "opus-5.5": {"cli": "claude", "model": "claude-opus-5-5"},
     "sol-6.2": {"cli": "pi", "model": "openai-codex/gpt-6.2-sol"},
     "luna-6": {"cli": "pi", "model": "openai-codex/gpt-6-luna"},
+    "gemini-4-neon": {"cli": "agy", "model": "gemini-4-neon"},
+    "gemini-4-hydrogen": {"cli": "agy", "model": "gemini-4-hydrogen"},
+    "gemini-4-carbon": {"cli": "agy", "model": "gemini-4-carbon"},
 }
 # Every tool: the sandbox, not the tool list, decides what the agent can change.
 CLAUDE_TOOLS = ("Bash", "Read", "Write", "Edit", "Grep", "Glob")
@@ -47,12 +50,19 @@ HOME = Path.home()
 # Hidden in the sandbox: credentials it does not need. Slurm stays reachable through SLURM_WRAPPERS.
 HIDDEN = (HOME / ".ssh", HOME / ".config/gh", HOME / ".netrc", HOME / ".git-credentials",
           HOME / ".huggingface", Path(os.environ.get("HF_HOME", HOME / ".cache/huggingface")) / "token")
+# Hidden too: the user's global instructions for each CLI. The agent follows the repository only:
+# its prompt, the loop's instructions and the repository's skills.
+GLOBAL_INSTRUCTIONS = (HOME / ".claude/CLAUDE.md", HOME / ".pi/agent/AGENTS.md", HOME / ".pi/agent/CLAUDE.md",
+                       HOME / ".gemini/config/AGENTS.md", HOME / ".gemini/GEMINI.md")
 # What each CLI must write (sessions, locks, token refresh), with the parts that hold code (Pi
-# extensions, Claude plugins) kept read-only, so nothing planted there runs in a later session.
+# extensions, Claude plugins) kept read-only, so nothing planted there runs in a later session. The
+# third part is code the CLI writes again on each start (agy's shell helper, built-in plugins and
+# updater state): it gets an empty folder that ends with the sandbox.
 # sbatch, srun, salloc and scancel with the agent's guardrails (size, time, own jobs only), first on its PATH.
 SLURM_WRAPPERS = ROOT / "scripts" / "agent-slurm"
-CLI_STATE = {"pi": ((HOME / ".pi/agent",), ("extensions", "agents", "bin", "npm", "git", "themes", "sessions")),
-             "claude": ((HOME / ".claude", HOME / ".claude.json"), ("plugins", "dev-mods", "ide", "daemon", "jobs", "backups"))}
+CLI_STATE = {"pi": ((HOME / ".pi/agent",), ("extensions", "agents", "bin", "npm", "git", "themes", "sessions"), ()),
+             "claude": ((HOME / ".claude", HOME / ".claude.json"), ("plugins", "dev-mods", "ide", "daemon", "jobs", "backups"), ()),
+             "agy": ((HOME / ".gemini/antigravity-cli", HOME / ".config/antigravity"), (), ("bin", "builtin", "updater"))}
 KINDS = ("benchmark", "layer", "kernel")
 TARGETS = ("general", "chat", "agentic", "rl", "rl-agentic", "eval")
 PROPOSAL = {"target": TARGETS, "model_profile": str, "scenario": str, "suite": str, "hypothesis": str, "kind": KINDS}
@@ -216,20 +226,28 @@ def work_dir(manifest: dict[str, Any], experiment: str) -> Path:
 def sandbox(cli: str, writable: list[Path], scratch: Path, env: dict[str, str] | None = None) -> list[str]:
     if not shutil.which("bwrap"):
         raise RuntimeError("bwrap is not installed: the analysis agent runs only inside its sandbox")
-    state, read_only = CLI_STATE[cli]
+    state, read_only, fresh = CLI_STATE[cli]
     uv_cache = [Path(os.environ["UV_CACHE_DIR"])] if os.environ.get("UV_CACHE_DIR") else []
     args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    # A hidden file reads as empty: /dev/null mounted there cannot be opened (the mount allows no devices).
+    empty = scratch / "hidden-empty"
+    scratch.mkdir(parents=True, exist_ok=True)
+    empty.write_text("")
     for path in [*writable, scratch, *state, *uv_cache]:
         if path.exists():  # bwrap takes absolute paths
             args += ["--bind", str(path.resolve()), str(path.resolve())]
     for name in read_only:
         if (state[0] / name).exists():
             args += ["--ro-bind", str(state[0] / name), str(state[0] / name)]
-    for path in [*map(Path, HIDDEN), *(ROOT / "harness").glob("**/instructions.md")]:
+    for name in fresh:
+        if (state[0] / name).exists():
+            args += ["--tmpfs", str(state[0] / name)]
+    for path in [*map(Path, HIDDEN), *GLOBAL_INSTRUCTIONS, *(ROOT / "harness").glob("**/instructions.md")]:
+        path = path.resolve() if path.is_symlink() else path  # bwrap cannot mount over a link
         if path.is_dir():
             args += ["--tmpfs", str(path)]
         elif path.exists():
-            args += ["--ro-bind", "/dev/null", str(path)]
+            args += ["--ro-bind", str(empty), str(path)]
     # uv's tool folder and ruff's cache would land in $HOME and the repository: point them at scratch.
     for name, path in (("TMPDIR", scratch), ("XDG_CACHE_HOME", scratch / "cache"), ("UV_TOOL_DIR", scratch / "uv-tools"),
                        ("UV_TOOL_BIN_DIR", scratch / "uv-tools" / "bin"), ("RUFF_CACHE_DIR", scratch / "ruff-cache")):
@@ -247,23 +265,38 @@ def command(agent: str, text: str, effort: str, dirs: list[str] = ()) -> list[st
                 "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--permission-mode", "dontAsk",
                 "--max-turns", str(MAX_TURNS), "--strict-mcp-config",
                 *(arg for d in dirs for arg in ("--add-dir", d)), "--allowedTools", *CLAUDE_TOOLS]
+    if spec["cli"] == "agy":
+        # Its tools ask before they run unless told not to: the sandbox decides what they can change.
+        return ["agy", "-p", text, "--model", spec["model"], "--effort", effort, "--output-format", "json",
+                "--json-schema", json.dumps(schema(settings()["max_proposals"])), "--dangerously-skip-permissions",
+                "--disable-slash-commands", *(arg for d in dirs for arg in ("--add-dir", d))]
     skills = [arg for name in SKILLS for arg in ("--skill", str(ROOT / ".agents/skills" / name))]
     return ["pi", "-p", "--model", spec["model"], "--thinking", effort, "--tools", PI_TOOLS, "--no-session",
             "--no-extensions", "--no-skills", "--no-mcp", *skills, text]
 
 
-# Pi lists the models it can reach; refuse one it does not, instead of falling back to another.
+# Pi and agy list the models they can reach; refuse one they do not, instead of falling back to another.
 def check_available(agent: str) -> None:
     spec = AGENTS[agent]
-    if spec["cli"] == "pi":
-        listed = subprocess.run(["pi", "--list-models", spec["model"].split("/")[-1]], check=False, capture_output=True,
-                                text=True, timeout=120, stdin=subprocess.DEVNULL).stdout
-        if spec["model"].split("/")[-1] not in listed:
-            raise RuntimeError(f"{spec['model']} is not in Pi's model list (pi --list-models)")
+    name = spec["model"].split("/")[-1]
+    listing = {"pi": ["pi", "--list-models", name], "agy": ["agy", "models"]}.get(spec["cli"])
+    if listing:
+        listed = subprocess.run(listing, check=False, capture_output=True, text=True, timeout=120,
+                                stdin=subprocess.DEVNULL).stdout
+        if name not in listed:  # agy lists each model once per effort: <model>-<effort>
+            raise RuntimeError(f"{spec['model']} is not in the model list ({' '.join(listing)})")
 
 
-# The JSON answer: Claude Code's structured output, or the last JSON object in Pi's reply.
+# The JSON answer: Claude Code's or agy's structured output, or the last JSON object in Pi's reply.
 def answer(agent: str, stdout: str) -> dict[str, Any]:
+    if AGENTS[agent]["cli"] == "agy":
+        envelope = json.loads(stdout)
+        if envelope.get("status") != "SUCCESS":
+            raise RuntimeError(f"agent error: {envelope.get('status')}: {str(envelope.get('response'))[-300:]}")
+        data = envelope.get("structured_output")
+        result = data if isinstance(data, dict) else json.loads(envelope["response"])
+        result["_meta"] = {k: envelope.get(k) for k in ("conversation_id", "num_turns", "duration_seconds", "usage")}
+        return result
     if AGENTS[agent]["cli"] == "claude":
         envelope = json.loads(stdout)
         if envelope.get("is_error"):

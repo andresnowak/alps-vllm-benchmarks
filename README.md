@@ -782,7 +782,7 @@ token; decode points ask for 256 at temperature 0, so the output tokens give the
 
 `scripts/harness.py` runs an optimization loop over these benchmarks. Plain code drives it: an
 append-only ledger (`harness/ledger.jsonl`) and short, stateless ticks that check, submit and
-collect runs. An agent (`claude -p` or `pi -p`, read only) analyses each finished run, writes its
+collect runs. An agent (`claude -p`, `pi -p` or `agy -p`, in a sandbox) analyses each finished run, writes its
 notes and proposes next runs. The loop runs jobs on its own up to a node budget; a larger job
 waits for your approval, and kernel work goes to an interactive session. You steer the agent in
 `harness/instructions.md`; the loop's numbers are settings (`harness.py config`). Design:

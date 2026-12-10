@@ -32,6 +32,11 @@ class AnswerTests(unittest.TestCase):
         pi = ha.command("sol-6.2", "hi", "high")
         self.assertEqual((pi[pi.index("--tools") + 1], pi.count("--skill")), ("read,bash,edit,write,grep,find,ls", 2))
         self.assertTrue({"--no-extensions", "--no-skills", "--no-mcp"} <= set(pi))
+        agy = ha.command("gemini-4-neon", "hi", "high", ["/logs"])
+        self.assertEqual(agy[:3], ["agy", "-p", "hi"])
+        self.assertTrue({"--dangerously-skip-permissions", "--disable-slash-commands"} <= set(agy))
+        self.assertEqual(json.loads(agy[agy.index("--json-schema") + 1])["required"][0], "notes")
+        self.assertEqual(agy[agy.index("--add-dir") + 1], "/logs")
 
     def test_the_sandbox_writes_only_its_folders_and_hides_slurm_and_instructions(self) -> None:
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -39,16 +44,18 @@ class AnswerTests(unittest.TestCase):
         for folder in (work, scratch, munge, state / "extensions"):
             folder.mkdir(parents=True)
         token.write_text("secret")
-        with mock.patch.object(ha, "HIDDEN", (munge, token)), mock.patch.dict(ha.CLI_STATE, {"pi": ((state,), ("extensions",))}):
+        rules = temp / "CLAUDE.md"  # the user's global instructions
+        rules.write_text("run memo")
+        with mock.patch.object(ha, "HIDDEN", (munge, token)), mock.patch.object(ha, "GLOBAL_INSTRUCTIONS", (rules,)), mock.patch.dict(ha.CLI_STATE, {"pi": ((state,), ("extensions",), ())}):
             prefix = ha.sandbox("pi", [work], scratch)
             with mock.patch("shutil.which", lambda name: None), self.assertRaisesRegex(RuntimeError, "bwrap"):
                 ha.sandbox("pi", [work], scratch)
         pairs = list(pairwise(prefix))
         self.assertEqual(prefix[:4], ["bwrap", "--ro-bind", "/", "/"])
         for pair in (("--bind", str(work)), ("--bind", str(state)), ("--ro-bind", str(state / "extensions")),
-                     ("--tmpfs", str(munge)), ("/dev/null", str(token))):
+                     ("--tmpfs", str(munge)), (str(scratch / "hidden-empty"), str(token)), (str(scratch / "hidden-empty"), str(rules))):
             self.assertIn(pair, pairs)
-        self.assertTrue(any(b.endswith("instructions.md") for a, b in pairs if a == "/dev/null"))
+        self.assertTrue(any(b.endswith("instructions.md") for a, b in pairs if a == str(scratch / "hidden-empty")))
         self.assertIn("--unshare-pid", prefix)
         self.assertTrue(prefix[prefix.index("PATH") + 1].startswith(str(ha.SLURM_WRAPPERS)))  # Slurm through the wrappers
         self.assertNotIn("/run/munge", prefix)
@@ -59,6 +66,10 @@ class AnswerTests(unittest.TestCase):
         envelope = json.dumps({"structured_output": ANSWER, "session_id": "s", "is_error": False})
         self.assertEqual(ha.answer("opus-5.5", envelope)["_meta"]["session_id"], "s")
         self.assertEqual(ha.answer("sol-6.2", f"thinking {{about}} it...\n{json.dumps(ANSWER)}\n")["verdict"], "within noise")
+        agy = json.dumps({"status": "SUCCESS", "structured_output": ANSWER, "conversation_id": "c", "num_turns": 3})
+        self.assertEqual(ha.answer("gemini-4-neon", agy)["_meta"]["conversation_id"], "c")
+        with self.assertRaisesRegex(RuntimeError, "agent error"):
+            ha.answer("gemini-4-neon", json.dumps({"status": "ERROR", "response": "quota"}))
 
     def test_invalid_answers_are_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing"):
